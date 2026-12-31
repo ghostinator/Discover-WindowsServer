@@ -94,6 +94,55 @@ Describe 'Get-ShareDeepScanStats' {
     }
 }
 
+Describe 'A share list that could not be read is not an empty list' {
+    BeforeAll {
+        # Get-CommandAvailable is $false for everything else, so nothing real is read.
+        function Set-ListMocks([string]$Service, [int]$Defined, [string]$Rows) {
+            $script:Svc = $Service; $script:Defined = $Defined; $script:Rows = $Rows
+            Mock Get-CommandAvailable -ModuleName FileShares { $Name -in @('Get-SmbShare','Get-SmbShareAccess') }
+            Mock Get-Service -ModuleName FileShares { [pscustomobject]@{ Status=$script:Svc } } -ParameterFilter { $Name -eq 'LanmanServer' }
+            Mock Get-Service -ModuleName FileShares { }
+            Mock Test-RegistryPathSafe -ModuleName FileShares { $true }
+            Mock Get-Item -ModuleName FileShares { [pscustomobject]@{ ValueCount=$script:Defined } } -ParameterFilter { $LiteralPath -like '*LanmanServer\Shares' }
+            Mock Get-ShareRootAclSummary -ModuleName FileShares { [pscustomobject]@{ Share=$Share } }
+            & (Get-Module FileShares) {
+                function script:Get-SmbShare { [CmdletBinding()] param()
+                    foreach ($n in ($script:StubRows -split ',' | Where-Object { $_ })) { [pscustomobject]@{ Name=$n; Path='C:\x'; Description=''; ShareType='FileSystemDirectory'; FolderEnumerationMode=''; EncryptData=$false } }
+                    if ($script:StubFails) { Write-Error 'cannot list shares' }
+                }
+                function script:Get-SmbShareAccess { [CmdletBinding()] param($Name) Write-Error 'access denied' }
+            }
+        }
+        function Invoke-Shares([bool]$Fails) {
+            & (Get-Module FileShares) { param($r, $f) $script:StubRows = $r; $script:StubFails = $f } $script:Rows $Fails
+            $script:Ctx = New-DiscoveryContext -Mode Fast -Config (Get-DiscoveryConfigBundle -ConfigDirectory (Join-Path $PSScriptRoot '..\..\config'))
+            Invoke-DiscoveryCollection -Context $script:Ctx
+        }
+    }
+    AfterAll { & (Get-Module FileShares) { Remove-Item Function:\Get-SmbShare, Function:\Get-SmbShareAccess -ErrorAction SilentlyContinue } }
+
+    It 'fails when <Text>' -ForEach @(
+        @{ Text='the service runs but lists nothing';           Service='Running'; Defined=0; Rows='' }
+        @{ Text='the service is stopped but shares are defined'; Service='Stopped'; Defined=2; Rows='' }
+        @{ Text='only an administrative share came back';       Service='Running'; Defined=0; Rows='C$' }
+    ) {
+        Set-ListMocks $Service $Defined $Rows
+        { Invoke-Shares $true } | Should -Throw 'The file shares could not be listed*cannot list shares*'
+    }
+    It 'believes an empty list when the service is stopped and no share is defined' {
+        Set-ListMocks 'Stopped' 0 ''
+        @((Invoke-Shares $true).SmbShares).Count | Should -Be 0
+        @($script:Ctx.Limitations | Where-Object { $_.Message -like 'The Server service is not running*' }).Count | Should -Be 1
+    }
+    It 'keeps what it could read, says entries may be missing, and never calls unread permissions "not Everyone"' {
+        Set-ListMocks 'Running' 1 'Data'
+        $raw = Invoke-Shares $true
+        $raw.SmbShares[0].Name | Should -Be 'Data'
+        $raw.SmbShares[0].EveryoneShareAccess | Should -Be $null
+        @($script:Ctx.Limitations | Where-Object { $_.Message -like '*could not be listed completely*' -or $_.Message -like 'Permissions of share*' }).Count | Should -Be 2
+    }
+}
+
 Describe 'Get-ShareMigrationFlags' {
     It 'recognises profile / home / redirected-folder shares' {
         (Get-ShareMigrationFlags -Name 'Users' -Path 'D:\Users' -Description '').IsProfileOrRedirectedShare | Should -BeTrue

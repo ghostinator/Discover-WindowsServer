@@ -67,6 +67,16 @@ function Get-FleetRunMetadata {
     try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json) } catch { return $null }
 }
 
+function Get-FleetClientReference {
+    <#
+        What a client-facing file calls a server: the first block of its RunId, never its name (a
+        collected hostname). It is the code that run's own client report carries. The rollup's
+        server table shows both, so the engineer can translate.
+    #>
+    param([AllowNull()][string]$RunId)
+    return $(if ($RunId) { ($RunId -split '-')[0] } else { 'unknown' })
+}
+
 function Get-FleetRunOutcome {
     <#
         Reads Invoke-FleetDiscovery.ps1's own fleet-run-results.json (one entry per target it was
@@ -92,6 +102,19 @@ function Get-FleetRunOutcome {
         $parsed = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
         return ,@($parsed)
     } catch { return ,@() }
+}
+
+function Get-FleetResultFolder {
+    <#
+        The run folder behind one fleet-run-results.json entry, or $null. Looked up by name inside
+        THIS engagement folder, because every dataset is merged from here too. The recorded path is
+        only right until the engagement is moved or copied to another place.
+    #>
+    param([Parameter(Mandatory)][string]$EngagementFolder, [Parameter(Mandatory)]$Outcome)
+    if ($Outcome.Status -notin 'Succeeded', 'Partial' -or -not $Outcome.LocalResultPath) { return $null }
+    $dir = Join-Path $EngagementFolder (Split-Path -Leaf ([string]$Outcome.LocalResultPath))
+    if (Test-Path -LiteralPath $dir -PathType Container) { return (Get-Item -LiteralPath $dir) }
+    return $null
 }
 
 function Add-FleetRowStamp {
@@ -376,7 +399,22 @@ function Get-FleetCorrelations {
 function Get-FleetFolderSummary {
     param([Parameter(Mandatory)]$RunDir)
     $meta = Get-FleetRunMetadata -RunFolder $RunDir.FullName
-    if (-not $meta) { return [pscustomobject]@{ ComputerName = $RunDir.Name; Mode = ''; FindingCount = 0; Status = 'Succeeded'; ErrorMessage = 'No collection-metadata.json found in this folder.'; ReadinessGrade = ''; ReadinessScore = $null } }
+    # Not "Succeeded" with 0 findings: without its metadata nobody can say what this run covered.
+    if (-not $meta) { return [pscustomobject]@{ ComputerName = $RunDir.Name; Mode = ''; FindingCount = $null; Status = 'Partial'; ErrorMessage = 'No readable collection-metadata.json in this folder, so its results are incomplete.'; ReadinessGrade = ''; ReadinessScore = $null; ClientReference = '' } }
+    # The engine's own verdict, for a folder that did not come through Invoke-FleetDiscovery.ps1. In a
+    # run unpacked from its own ZIP the phase is still Archiving: everything else was done by then.
+    $run = try { Get-Content -LiteralPath (Join-Path $RunDir.FullName 'evidence\status\status.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null }
+    $lost = @($run.OutputFailures | Where-Object { $_ }) -join ' '
+    $absent = @($meta.Datasets | Where-Object { $_.Rows -gt 0 -and -not (Test-Path -LiteralPath (Join-Path $RunDir.FullName ('evidence\data\json\{0}.json' -f $_.Name))) }).Count
+    $partial = @(
+        if ($run -and $run.Phase -notin 'Complete', 'Archiving') { 'The scan stopped before it finished, so its results are incomplete.' }
+        if ($lost) { "Part of the output could not be produced: $lost" }
+        if ($absent) { "$absent data file(s) of this run are missing from the folder." }
+    )
+    # A check that did not run does not make the run Partial, but the engineer has to see which one: the
+    # client files say "ask us". Same rule as Get-IncompleteNote in Core.psm1.
+    $notRun = (@($meta.ExcludedModules | Where-Object { $_ -and ($_ -ne 'ConfigDependencyScan' -or $meta.Mode -ne 'Fast') }) +
+        @($meta.ModuleStatuses | Where-Object { $_.Outcome -and $_.Outcome -ne 'Completed' -and $_.Status -ne 'NotApplicable' } | ForEach-Object { $_.ModuleName })) -join ', '
     $riskCount = @($meta.Datasets | Where-Object { $_.Name -eq 'ScopingRisks' } | Select-Object -First 1).Rows
     # Read directly rather than via Merge-FleetDataset (which merges across the WHOLE engagement
     # folder) - this function only ever looks at one run folder at a time.
@@ -390,7 +428,8 @@ function Get-FleetFolderSummary {
             if ($readinessRow) { $readinessGrade = [string]$readinessRow.Grade; $readinessScoreValue = $readinessRow.Score }
         } catch { }
     }
-    [pscustomobject]@{ ComputerName = $meta.ComputerName; Mode = $meta.Mode; FindingCount = $riskCount; Status = 'Succeeded'; ErrorMessage = ''; ReadinessGrade = $readinessGrade; ReadinessScore = $readinessScoreValue }
+    [pscustomobject]@{ ComputerName = $meta.ComputerName; Mode = $meta.Mode; FindingCount = $riskCount; ReadinessGrade = $readinessGrade; ReadinessScore = $readinessScoreValue; ClientReference = (Get-FleetClientReference $meta.RunId)
+        Status = $(if ($partial) { 'Partial' } else { 'Succeeded' }); ErrorMessage = ($partial + @(if ($notRun) { "Checks that did not run or complete: $notRun" })) -join ' | ' }
 }
 
 function Get-FleetRollupModel {
@@ -414,10 +453,22 @@ function Get-FleetRollupModel {
     # than through a real fleet run.
     $serverSummaries = @(if (@($outcomes).Count -gt 0) {
         foreach ($o in $outcomes) {
-            if ($o.Status -eq 'Succeeded' -and $o.LocalResultPath -and (Test-Path -LiteralPath $o.LocalResultPath)) {
-                Get-FleetFolderSummary -RunDir (Get-Item -LiteralPath $o.LocalResultPath)
+            $dir = Get-FleetResultFolder -EngagementFolder $EngagementFolder -Outcome $o
+            if ($dir) {
+                $summary = Get-FleetFolderSummary -RunDir $dir
+                # Results are here, but something is still wrong on the server (see Invoke-FleetDiscovery.ps1).
+                if ($o.Status -eq 'Partial') {
+                    $summary.Status = 'Partial'
+                    # The launcher read the same status.json, so do not say it twice.
+                    $own = @($summary.ErrorMessage -split ' \| ' | Where-Object { -not ([string]$o.ErrorMessage).Contains($_) })
+                    $summary.ErrorMessage = (@([string]$o.ErrorMessage) + $own -ne '') -join ' | '
+                }
+                $summary
             } else {
-                [pscustomobject]@{ ComputerName = $o.ComputerName; Mode = ''; FindingCount = 0; Status = [string]$o.Status; ErrorMessage = [string]$o.ErrorMessage; ReadinessGrade = ''; ReadinessScore = $null }
+                # FindingCount stays empty: nothing was read, which is not the same as no findings.
+                $lost = $o.Status -in 'Succeeded', 'Partial'
+                [pscustomobject]@{ ComputerName = $o.ComputerName; Mode = ''; FindingCount = $null; Status = $(if ($lost) { 'Results missing' } else { [string]$o.Status })
+                    ErrorMessage = (@($(if ($lost) { 'The run finished, but its result folder is not in this engagement folder, so nothing from this server is included here.' }), [string]$o.ErrorMessage) -ne '') -join ' | '; ReadinessGrade = ''; ReadinessScore = $null; ClientReference = '' }
             }
         }
     } else {
@@ -587,11 +638,11 @@ function Write-FleetRollupHtml {
     }
     [void]$html.AppendLine('</div>')
 
-    [void]$html.AppendLine('<h2>Servers</h2><table><tr><th>Computer</th><th>Status</th><th>Mode</th><th>Findings</th><th>Readiness</th><th>Details</th></tr>')
+    [void]$html.AppendLine('<h2>Servers</h2><table><tr><th>Computer</th><th>Client ref</th><th>Status</th><th>Mode</th><th>Findings</th><th>Readiness</th><th>Details</th></tr>')
     foreach ($s in $Model.ServerSummaries) {
         $rowClass = if ($s.Status -ne 'Succeeded') { ' class="status-bad"' } else { '' }
         $readinessCell = if ($s.ReadinessGrade) { "$($s.ReadinessGrade) ($($s.ReadinessScore))" } else { '' }
-        [void]$html.AppendLine("<tr$rowClass><td>$(& $esc $s.ComputerName)</td><td>$(& $esc $s.Status)</td><td>$(& $esc $s.Mode)</td><td>$(& $esc $s.FindingCount)</td><td>$(& $esc $readinessCell)</td><td>$(& $esc $s.ErrorMessage)</td></tr>")
+        [void]$html.AppendLine("<tr$rowClass><td>$(& $esc $s.ComputerName)</td><td>$(& $esc $s.ClientReference)</td><td>$(& $esc $s.Status)</td><td>$(& $esc $s.Mode)</td><td>$(& $esc $s.FindingCount)</td><td>$(& $esc $readinessCell)</td><td>$(& $esc $s.ErrorMessage)</td></tr>")
     }
     [void]$html.AppendLine('</table>')
 
@@ -599,7 +650,7 @@ function Write-FleetRollupHtml {
     # combined diagram across servers would be misleading given Target is free text.
     $anyDiagram = $false
     $diagramSectionHtml = [System.Text.StringBuilder]::new()
-    foreach ($s in ($Model.ServerSummaries | Where-Object { $_.Status -eq 'Succeeded' })) {
+    foreach ($s in ($Model.ServerSummaries | Where-Object { $_.Status -in 'Succeeded', 'Partial' })) {
         $serverEdges = @($Model.DependencyEdges | Where-Object { $_.ComputerName -eq $s.ComputerName })
         $svg = Get-FleetDependencyDiagramSvg -Edges $serverEdges
         if (-not $svg) { continue }
@@ -951,18 +1002,18 @@ function Write-FleetDashboardReport {
         [void]$overviewBody.AppendLine(('<div class="kpi"><div class="n">{0}</div><div class="l">Avg. readiness score</div></div>' -f $Model.FleetAverageReadiness))
     }
     [void]$overviewBody.AppendLine('</div>')
-    [void]$overviewBody.AppendLine('<h2>Servers</h2><div class="tablebox"><table><thead><tr><th>Computer</th><th>Status</th><th>Mode</th><th>Findings</th><th>Readiness</th><th>Details</th></tr></thead><tbody>')
+    [void]$overviewBody.AppendLine('<h2>Servers</h2><div class="tablebox"><table><thead><tr><th>Computer</th><th>Client ref</th><th>Status</th><th>Mode</th><th>Findings</th><th>Readiness</th><th>Details</th></tr></thead><tbody>')
     foreach ($s in $Model.ServerSummaries) {
         $rowClass = if ($s.Status -ne 'Succeeded') { ' class="status-bad"' } else { '' }
         $readinessCell = if ($s.ReadinessGrade) { "$($s.ReadinessGrade) ($($s.ReadinessScore))" } else { '' }
-        [void]$overviewBody.AppendLine("<tr$rowClass><td>$(& $esc $s.ComputerName)</td><td>$(& $esc $s.Status)</td><td>$(& $esc $s.Mode)</td><td>$(& $esc $s.FindingCount)</td><td>$(& $esc $readinessCell)</td><td>$(& $esc $s.ErrorMessage)</td></tr>")
+        [void]$overviewBody.AppendLine("<tr$rowClass><td>$(& $esc $s.ComputerName)</td><td>$(& $esc $s.ClientReference)</td><td>$(& $esc $s.Status)</td><td>$(& $esc $s.Mode)</td><td>$(& $esc $s.FindingCount)</td><td>$(& $esc $readinessCell)</td><td>$(& $esc $s.ErrorMessage)</td></tr>")
     }
     [void]$overviewBody.AppendLine('</tbody></table></div>')
     & $addNavAndPane 'Summary' '' $overviewBody.ToString() $true
 
     $diagramPaneBody = [System.Text.StringBuilder]::new()
     $anyDiagram = $false
-    foreach ($s in ($Model.ServerSummaries | Where-Object { $_.Status -eq 'Succeeded' })) {
+    foreach ($s in ($Model.ServerSummaries | Where-Object { $_.Status -in 'Succeeded', 'Partial' })) {
         $serverEdges = @($Model.DependencyEdges | Where-Object { $_.ComputerName -eq $s.ComputerName })
         $svg = Get-FleetDependencyDiagramSvg -Edges $serverEdges
         if (-not $svg) { continue }
@@ -1059,7 +1110,8 @@ function Get-FleetClientSafeDataset {
         Discover-WindowsServer.psm1's Datasets=@($Context.DataSets.Keys | ...) metadata block).
         Reading the recorded Visibility instead of assuming a hardcoded list means this can never
         silently drift from what an individual server's own client report would have shown for
-        the same dataset.
+        the same dataset. ComputerName becomes the server's reference here, once, so no client
+        table can show the name.
     #>
     param([Parameter(Mandatory)][string]$EngagementFolder, [Parameter(Mandatory)][string]$DatasetName)
     $allRows = [System.Collections.Generic.List[object]]::new()
@@ -1074,7 +1126,10 @@ function Get-FleetClientSafeDataset {
             $parsed = Get-Content -LiteralPath $dataPath -Raw | ConvertFrom-Json
             $rows = @($parsed)
         } catch { continue }
-        foreach ($stamped in (Add-FleetRowStamp -Rows $rows -ComputerName $meta.ComputerName -RunId $meta.RunId -Mode $meta.Mode)) { $allRows.Add($stamped) }
+        foreach ($stamped in (Add-FleetRowStamp -Rows $rows -ComputerName $meta.ComputerName -RunId $meta.RunId -Mode $meta.Mode)) {
+            $stamped.ComputerName = Get-FleetClientReference $meta.RunId
+            $allRows.Add($stamped)
+        }
     }
     # Same reasoning as Merge-FleetDataset's own return - see its comment.
     return $allRows.ToArray()
@@ -1085,8 +1140,8 @@ function Get-FleetClientHeadlines {
         The fleet-scale equivalent of ReportBuilder.psm1's Get-RbClientHeadlines: Critical/High
         findings only, Title + WhyItMattersForScoping only (never Evidence, Subject or any other
         field that can carry a path/account/port), grouped by Title across the WHOLE fleet rather
-        than deduplicated away within one server - so a client sees "SMBv1 enabled - affects
-        SRV-A, SRV-B, SRV-D" as one line instead of the same generic finding repeated per server.
+        than deduplicated away within one server - so a client sees "SMBv1 enabled" once, with the
+        references of the servers it affects, instead of the same generic finding per server.
         ScopingRisks itself is Internal (see Discover-WindowsServer.psm1) - reading it here is
         safe ONLY because just these two authored (not collected) fields are ever extracted, the
         same safety contract Get-RbClientHeadlines already relies on for the single-server report.
@@ -1094,15 +1149,24 @@ function Get-FleetClientHeadlines {
     param([Parameter(Mandatory)][string]$EngagementFolder)
     $rows = Merge-FleetDataset -EngagementFolder $EngagementFolder -DatasetName 'ScopingRisks'
     $safe = @($rows | Where-Object { $_.Severity -in @('Critical','High') -and $_.Title -and -not ($_.PSObject.Properties['ClientSafe'] -and $_.ClientSafe -eq $false) } |
-        ForEach-Object { [pscustomobject]@{ Title = [string]$_.Title; Category = [string]$_.Category; WhyItMatters = [string]$_.WhyItMattersForScoping; ComputerName = [string]$_.ComputerName } })
+        ForEach-Object { [pscustomobject]@{ Title = [string]$_.Title; Category = [string]$_.Category; WhyItMatters = [string]$_.WhyItMattersForScoping; Server = (Get-FleetClientReference $_.RunId) } })
     return ,@($safe | Group-Object Title | ForEach-Object {
         [pscustomobject]@{
             Topic        = $_.Group[0].Category
             WhatWeFound  = $_.Name
             WhyItMatters = $_.Group[0].WhyItMatters
-            AffectedServers = (@($_.Group.ComputerName | Select-Object -Unique | Sort-Object) -join ', ')
+            AffectedServers = (@($_.Group.Server | Select-Object -Unique | Sort-Object) -join ', ')
         }
     } | Sort-Object Topic)
+}
+
+function Hide-FleetIdentifier {
+    <# ReportBuilder.psm1's Hide-RbIdentifier for a fleet: share and printer names are typed by people, so UNC hosts, IPv4 addresses and the name of every server in the engagement come out. #>
+    param([AllowNull()][string]$Text, [string[]]$ServerNames = @())
+    $patterns = @('(?<=\\\\)[^\\\s]+', '\b\d{1,3}(?:\.\d{1,3}){3}\b')
+    foreach ($n in $ServerNames) { $patterns += '(?i)(?<![a-z0-9])' + [regex]::Escape($n) + '(?:\.[a-z0-9-]+)*(?![a-z0-9])' }
+    foreach ($p in $patterns) { $Text = [regex]::Replace($Text, $p, '[removed]') }
+    return $Text
 }
 
 function Get-FleetClientModel {
@@ -1114,18 +1178,27 @@ function Get-FleetClientModel {
     param([Parameter(Mandatory)][string]$EngagementFolder)
 
     $outcomes = Get-FleetRunOutcome -EngagementFolder $EngagementFolder
+    $runFolders = Get-FleetRunFolder -EngagementFolder $EngagementFolder
+    # Short names, also of servers that were never reached. An IP address target has its own pattern.
+    $names = @(@($outcomes | ForEach-Object { $_.ComputerName }) + @($runFolders | ForEach-Object { (Get-FleetRunMetadata -RunFolder $_.FullName).ComputerName }) |
+        Where-Object { $_ -and $_ -notmatch '^[\d.]+$' } | ForEach-Object { ([string]$_ -split '\.')[0] } | Select-Object -Unique)
+    # Reviewed: its results are part of this report, not only that a run once finished. Complete: and the
+    # run itself has nothing to report as missing. A backup check that did not run leaves no dataset.
+    $describe = { param($RunDir)
+        $meta = if ($RunDir) { Get-FleetRunMetadata -RunFolder $RunDir.FullName }
+        $backup = @($meta.Datasets | Where-Object { $_.Name -eq 'BackupDiscovery' })
+        [pscustomobject]@{ Server = (Get-FleetClientReference $meta.RunId); Reviewed = [bool]$meta; Complete = [bool]($meta -and -not (Get-FleetFolderSummary -RunDir $RunDir).ErrorMessage)
+            BackupChecked = $backup.Count -gt 0; NoBackupSeen = $backup.Count -gt 0 -and $backup[0].Rows -eq 0 }
+    }
     $serverStatus = @(if (@($outcomes).Count -gt 0) {
         foreach ($o in $outcomes) {
             # Deliberately no ErrorMessage here, unlike the internal rollup's server table - an
             # internal failure reason (a DCOM/Task Scheduler/WinRM detail) is Internal-visibility
             # information about this toolkit's own mechanics, not something to hand to a client.
-            [pscustomobject]@{ ComputerName = $o.ComputerName; Reviewed = ($o.Status -eq 'Succeeded') }
+            & $describe (Get-FleetResultFolder -EngagementFolder $EngagementFolder -Outcome $o)
         }
     } else {
-        foreach ($runDir in (Get-FleetRunFolder -EngagementFolder $EngagementFolder)) {
-            $meta = Get-FleetRunMetadata -RunFolder $runDir.FullName
-            [pscustomobject]@{ ComputerName = if ($meta) { $meta.ComputerName } else { $runDir.Name }; Reviewed = $true }
-        }
+        foreach ($runDir in $runFolders) { & $describe $runDir }
     })
 
     $apps = @(Get-FleetClientSafeDataset -EngagementFolder $EngagementFolder -DatasetName 'ApplicationFingerprints' |
@@ -1134,10 +1207,10 @@ function Get-FleetClientModel {
         Sort-Object Application, Server -Unique)
     $shares = @(Get-FleetClientSafeDataset -EngagementFolder $EngagementFolder -DatasetName 'SmbShares' |
         Where-Object { $_.IsUserShare } |
-        ForEach-Object { [pscustomobject]@{ 'Shared folder' = [string]$_.Name; Server = [string]$_.ComputerName; Description = [string]$_.Description } })
+        ForEach-Object { [pscustomobject]@{ 'Shared folder' = (Hide-FleetIdentifier $_.Name $names); Server = [string]$_.ComputerName } })   # no Description: free text that can hold anything
     $printers = @(Get-FleetClientSafeDataset -EngagementFolder $EngagementFolder -DatasetName 'Printers' |
         Where-Object { $_.Shared } |
-        ForEach-Object { [pscustomobject]@{ Printer = [string]$_.Name; Server = [string]$_.ComputerName } })
+        ForEach-Object { [pscustomobject]@{ Printer = (Hide-FleetIdentifier $_.Name $names); Server = [string]$_.ComputerName } })
     $vendors = @(Get-FleetClientSafeDataset -EngagementFolder $EngagementFolder -DatasetName 'VendorAgents' |
         ForEach-Object { [pscustomobject]@{ 'Third-party product' = [string]$_.AgentName; Purpose = [string]$_.Category; Server = [string]$_.ComputerName } } |
         Sort-Object 'Third-party product', Server -Unique)
@@ -1148,7 +1221,12 @@ function Get-FleetClientModel {
         Sort-Object Application, Server)
     $backupRows = @(Get-FleetClientSafeDataset -EngagementFolder $EngagementFolder -DatasetName 'BackupDiscovery')
     $backedUpServers = @($backupRows.ComputerName | Select-Object -Unique)
-    $notBackedUpServers = @($serverStatus | Where-Object { $_.Reviewed -and $backedUpServers -notcontains $_.ComputerName } | ForEach-Object { $_.ComputerName })
+    $notBackedUpServers = @($serverStatus | Where-Object { $_.NoBackupSeen } | ForEach-Object { $_.Server })
+    $backupUnchecked = @($serverStatus | Where-Object { -not $_.BackupChecked }).Count
+    $backupNote = @(
+        if ($notBackedUpServers.Count) { 'we did not detect backup software on: {0}. That may simply mean they are protected at the virtualisation or storage layer, which we cannot see from inside the server.' -f ($notBackedUpServers -join ', ') }
+        if ($backupUnchecked) { '{0} of {1} server(s) were not checked for backup software.' -f $backupUnchecked, @($serverStatus).Count }
+    ) -join ' '
 
     # Only Grade/Label/Score per server - never FindingsCounted, matching the same
     # client-safety reasoning as Get-RbClientModel's own Readiness field.
@@ -1163,7 +1241,7 @@ function Get-FleetClientModel {
     [pscustomobject]@{
         Generated       = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         ServerCount     = @($serverStatus).Count
-        ReviewedServers = @($serverStatus | Where-Object { $_.Reviewed } | ForEach-Object { $_.ComputerName })
+        ReviewedServers = @($serverStatus | Where-Object { $_.Reviewed } | ForEach-Object { $_.Server })
         Headlines       = Get-FleetClientHeadlines -EngagementFolder $EngagementFolder
         Applications    = $apps
         Shares          = $shares
@@ -1173,6 +1251,9 @@ function Get-FleetClientModel {
         AppStacks       = $stacks
         BackedUpServers = $backedUpServers
         NotBackedUpServers = $notBackedUpServers
+        BackupCheckedCount = @($serverStatus).Count - $backupUnchecked
+        BackupNote      = $backupNote
+        IncompleteCount = @($serverStatus | Where-Object { -not $_.Complete }).Count
         Readiness       = $readiness
         Limitations     = $limitations
     }
@@ -1220,16 +1301,18 @@ function Write-FleetClientHtmlReport {
     [void]$html.AppendLine('<title>Fleet Discovery Summary</title>')
     [void]$html.AppendLine(('<style>{0}</style></head><body>' -f (Get-FleetClientCss -AccentColorHex $b.Accent)))
     [void]$html.AppendLine("<header>$(Get-FleetLogoHtml -Branding $b)<h1>Fleet Discovery Summary</h1>")
-    [void]$html.AppendLine(("<div class=`"sub`">{0} &middot; {1} server(s) reviewed &middot; {2}</div></header><main>" -f (& $esc $b.Brand), $Model.ServerCount, (& $esc $Model.Generated)))
+    [void]$html.AppendLine(("<div class=`"sub`">{0} &middot; {1} of {2} server(s) reviewed &middot; {3}</div></header><main>" -f (& $esc $b.Brand), @($Model.ReviewedServers).Count, $Model.ServerCount, (& $esc $Model.Generated)))
 
     [void]$html.AppendLine('<h2>What this document is</h2>')
     [void]$html.AppendLine('<p class="lead">We ran a read-only review of these servers to understand what they do and what depends on them, so that any future migration, replacement or retirement is planned around the things that actually matter to your business.</p>')
     [void]$html.AppendLine('<div class="callout"><b>Nothing was changed on any server.</b> Each review only read configuration. Everything below is our best reading of what the servers report about themselves, and we need you to confirm it.</div>')
+    [void]$html.AppendLine('<p class="muted">Servers are listed by a reference code instead of their name. Ask us which server a code stands for.</p>')
+    if ($Model.IncompleteCount) { [void]$html.AppendLine(('<div class="callout"><b>This summary is incomplete.</b> {0} of {1} server(s) were not reviewed completely, so something may be missing here. Ask us which ones.</div>' -f $Model.IncompleteCount, $Model.ServerCount)) }
 
     [void]$html.AppendLine('<div class="facts">')
     [void]$html.AppendLine(('<div class="fact"><div class="l">Servers reviewed</div><div class="v">{0} of {1}</div></div>' -f @($Model.ReviewedServers).Count, $Model.ServerCount))
     [void]$html.AppendLine(('<div class="fact"><div class="l">Things worth your attention</div><div class="v">{0}</div></div>' -f @($Model.Headlines).Count))
-    [void]$html.AppendLine(('<div class="fact"><div class="l">Servers without backup detected</div><div class="v">{0}</div></div>' -f @($Model.NotBackedUpServers).Count))
+    [void]$html.AppendLine(('<div class="fact"><div class="l">Servers without backup detected</div><div class="v">{0} of {1} checked</div></div>' -f @($Model.NotBackedUpServers).Count, $Model.BackupCheckedCount))
     [void]$html.AppendLine('</div>')
 
     if (@($Model.Readiness).Count -gt 0) {
@@ -1254,12 +1337,14 @@ function Write-FleetClientHtmlReport {
     if (@($Model.Headlines).Count -gt 0) {
         [void]$html.AppendLine('<p>These are the items most likely to affect cost, timing or risk across your servers. None of them are accusations.</p>')
         [void]$html.AppendLine((ConvertTo-FleetHtmlTable -Rows $Model.Headlines))
+    } elseif ($Model.IncompleteCount) {
+        [void]$html.AppendLine('<p>Nothing to raise from the checks that completed. Not every check did, so this is not a clean bill of health.</p>')
     } else {
         [void]$html.AppendLine('<p>Nothing significant enough to raise here. That is a good outcome, but read the limitations at the end before treating it as a clean bill of health.</p>')
     }
 
-    if (@($Model.NotBackedUpServers).Count -gt 0) {
-        [void]$html.AppendLine(('<div class="callout"><b>Backup:</b> we did not detect backup software on: {0}. That may simply mean they are protected at the virtualisation or storage layer, which we cannot see from inside the server. Please confirm how each is backed up and when a restore was last tested.</div>' -f (& $esc ($Model.NotBackedUpServers -join ', '))))
+    if ($Model.BackupNote) {
+        [void]$html.AppendLine(('<div class="callout"><b>Backup:</b> {0} Please confirm how each is backed up and when a restore was last tested.</div>' -f (& $esc $Model.BackupNote)))
     }
 
     [void]$html.AppendLine('<h2>What this review could not tell us</h2><ul>')
@@ -1276,10 +1361,13 @@ function Write-FleetClientMarkdownReport {
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('# Fleet Discovery Summary')
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine(('**{0} server(s) reviewed** &middot; {1}' -f $Model.ServerCount, $Model.Generated))
+    [void]$sb.AppendLine(('**{0} of {1} server(s) reviewed** &middot; {2}' -f @($Model.ReviewedServers).Count, $Model.ServerCount, $Model.Generated))
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('> **Nothing was changed on any server.** Each review only read configuration. Everything below is our best reading of what the servers report about themselves, and we need you to confirm it.')
     [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('Servers are listed by a reference code instead of their name. Ask us which server a code stands for.')
+    [void]$sb.AppendLine('')
+    if ($Model.IncompleteCount) { [void]$sb.AppendLine(('> **This summary is incomplete.** {0} of {1} server(s) were not reviewed completely, so something may be missing here. Ask us which ones.' -f $Model.IncompleteCount, $Model.ServerCount)); [void]$sb.AppendLine('') }
     if (@($Model.Readiness).Count -gt 0) {
         [void]$sb.AppendLine('## Readiness snapshot'); [void]$sb.AppendLine('')
         [void]$sb.AppendLine('A transparent, rule-based indicator per server - not a certification. Always validate before using it in scoping.'); [void]$sb.AppendLine('')
@@ -1300,10 +1388,11 @@ function Write-FleetClientMarkdownReport {
     }
     [void]$sb.AppendLine('## Things worth your attention'); [void]$sb.AppendLine('')
     if (@($Model.Headlines).Count -gt 0) { [void]$sb.AppendLine((ConvertTo-FleetMarkdownTable -Rows $Model.Headlines)) }
+    elseif ($Model.IncompleteCount) { [void]$sb.AppendLine('_Nothing to raise from the checks that completed. Not every check did, so this is not a clean bill of health._') }
     else { [void]$sb.AppendLine('_Nothing significant enough to raise._') }
     [void]$sb.AppendLine('')
-    if (@($Model.NotBackedUpServers).Count -gt 0) {
-        [void]$sb.AppendLine(('> **Backup:** no backup software detected on: {0}.' -f ($Model.NotBackedUpServers -join ', ')))
+    if ($Model.BackupNote) {
+        [void]$sb.AppendLine(('> **Backup:** {0} Please confirm how each is backed up and when a restore was last tested.' -f $Model.BackupNote))
         [void]$sb.AppendLine('')
     }
     [void]$sb.AppendLine('## What this review could not tell us'); [void]$sb.AppendLine('')

@@ -33,6 +33,8 @@ function Get-EventUsageSummary {
 
 function Read-EventUsage {
     param([string]$LogName, [int[]]$Ids, [int]$Days, [int]$Max = 20000)
+    # A disabled log keeps its old events, so it would look like a long, quiet one.
+    if (-not (Get-WinEvent -ListLog $LogName -ErrorAction Stop).IsEnabled) { throw "The $LogName log is disabled." }
     $ev = @()
     try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName=$LogName; Id=$Ids; StartTime=(Get-Date).AddDays(-$Days) } -MaxEvents $Max -ErrorAction Stop) }
     catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
@@ -75,10 +77,13 @@ function Invoke-DiscoveryCollection {
     # ---- Domain controller: Kerberos TGT requests (4768) ----
     # The feature name alone misses a DC whose AD DS feature state is InstallPending, so also trust the DomainContext flag.
     if ((Test-RoleFeaturePresent -Context $Context -Pattern '(?i)^AD-Domain-Services$') -or (Test-DatasetFieldTrue -Context $Context -Dataset 'DomainContext' -Field 'IsDomainController')) {
-        $row = [ordered]@{ Status='Unavailable'; WindowDays=$days; TgtRequests=$null; LastTgt=''; CoverageDays=$null; Reason='' }
+        $row = [ordered]@{ Status='Unavailable'; WindowDays=$days; TgtRequests=$null; LastTgt=''; CoverageDays=$null; AuditSuccess=$null; Reason='' }
         try {
             $s = Read-EventUsage -LogName 'Security' -Ids 4768 -Days $days -Max 5000   # ponytail: capped at 5000; a capped count still means "busy"
             $row.Status='Queried'; $row.TgtRequests=$s.Count; $row.LastTgt=$s.Last; $row.CoverageDays=$s.CoverageDays
+            # "Kerberos Authentication Service" success auditing writes event 4768. With it off the log is silent, not idle.
+            $row.AuditSuccess = (Get-AuditSubcategoryState -SubcategoryGuid '{0CCE9242-69AE-11D9-BED3-505054503030}').Success
+            if ($s.Count -eq 0 -and $row.AuditSuccess -ne $true) { Add-Limitation -Context $Context -Module 'RoleUsageEvidence' -Message 'Kerberos authentication auditing is off or could not be read, so no logon events does not mean this domain controller is idle.' | Out-Null }
         } catch { $row.Reason = $_.Exception.Message; Add-Limitation -Context $Context -Module 'RoleUsageEvidence' -Message 'Domain controller authentication events could not be read; DC usage is unknown.' -Reason $row.Reason | Out-Null }
         $ad.Add([pscustomobject]$row)
     }

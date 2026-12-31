@@ -14,7 +14,7 @@ Runs all three layers and returns a single exit code. Use it before sharing the 
 handing it to an engineer. There is no git repository or CI pipeline behind this project, so
 there is nowhere to hang a pre-commit hook — this script is the substitute.
 
-A layer that *cannot* run (e.g. Pester not installed) reports `NOT RUN`, never `PASS`.
+A layer that *cannot* run (e.g. Pester not installed) reports `NOT RUN`, never `PASS`, and the exit code is then 2, not 0.
 
 ## The three layers
 

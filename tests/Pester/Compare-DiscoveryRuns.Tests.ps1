@@ -18,7 +18,8 @@ BeforeAll {
             [string]$RunId = "run-$ComputerName",
             [string]$StartTime = '2026-01-01T00:00:00',
             [hashtable]$Datasets = @{},
-            [hashtable]$DatasetVisibility = @{}
+            [hashtable]$DatasetVisibility = @{},
+            [hashtable]$ExtraMeta = @{}
         )
         $runDir = Join-Path $RunRoot ("Discover-WindowsServer_{0}_20260101_010101" -f $ComputerName)
         New-Item -ItemType Directory -Path (Join-Path $runDir 'evidence\data\json') -Force | Out-Null
@@ -26,7 +27,7 @@ BeforeAll {
             $vis = if ($DatasetVisibility.ContainsKey($name)) { $DatasetVisibility[$name] } else { 'Internal' }
             @{ Name = $name; Rows = @($Datasets[$name]).Count; Visibility = $vis }
         })
-        $meta = @{ RunId = $RunId; ComputerName = $ComputerName; Mode = 'Fast'; StartTime = $StartTime; Datasets = $datasetMeta }
+        $meta = @{ RunId = $RunId; ComputerName = $ComputerName; Mode = 'Fast'; StartTime = $StartTime; Datasets = $datasetMeta } + $ExtraMeta
         (ConvertTo-Json $meta -Depth 5) | Out-File (Join-Path $runDir 'evidence\collection-metadata.json') -Encoding utf8
         foreach ($name in $Datasets.Keys) {
             (ConvertTo-Json @($Datasets[$name]) -Depth 5) | Out-File (Join-Path $runDir ("evidence\data\json\{0}.json" -f $name)) -Encoding utf8
@@ -119,6 +120,64 @@ Describe 'Compare-DiscoveryRunPair' {
         $services = $result.DatasetResults | Where-Object { $_.DatasetName -eq 'Services' }
         @($services.Removed).Count | Should -Be 1
     }
+
+    Context 'when a run has no dataset because its check did not complete' {
+        BeforeAll {
+            function New-ShareRun([string]$Name, [hashtable]$ExtraMeta, [switch]$NoShares) {
+                $data = @{ InstalledApplications = @(@{ DisplayName = 'A' }) }; if (-not $NoShares) { $data['SmbShares'] = @(@{ Name = 'Data' }) }
+                New-FakeRunFolder -RunRoot (Join-Path $TestDrive "gap\$Name") -ComputerName 'SRV1' -Datasets $data -DatasetVisibility @{ SmbShares = 'Both' } -ExtraMeta $ExtraMeta
+            }
+            $script:Ran = @{ ExcludedModules = @(); ModuleStatuses = @(@{ ModuleName = 'FileShares'; Status = 'Ready'; Outcome = 'Completed' }) }
+            $script:Full = New-ShareRun 'full' $Ran
+            # $Why: the reason the engineer reads, with {0} for the run it applies to.
+            function Assert-NotCompared([string]$Gap, [string]$Why) {
+                foreach ($pair in @{ Old = $Full; New = $Gap; Which = 'current' }, @{ Old = $Gap; New = $Full; Which = 'baseline' }) {
+                    $r = (Compare-DiscoveryRunPair -BaselineRunFolder $pair.Old -CurrentRunFolder $pair.New).DatasetResults | Where-Object { $_.DatasetName -eq 'SmbShares' }
+                    $r.Supported | Should -BeFalse; $r.SkipReason | Should -Be ($Why -f $pair.Which)
+                    $report = New-DriftReport -BaselineRunFolder $pair.Old -CurrentRunFolder $pair.New -OutputPath (Join-Path $TestDrive "gap\out-$($pair.Which)")
+                    foreach ($f in $report.ClientHtmlPath, $report.ClientMarkdownPath) {
+                        $text = Get-Content -LiteralPath $f -Raw
+                        $text | Should -Not -Match '1 removed|1 new'; $text | Should -Match 'Not everything could be compared'
+                    }
+                    foreach ($f in $report.HtmlPath, $report.MarkdownPath) { Get-Content -LiteralPath $f -Raw | Should -Match ([regex]::Escape($Why -f $pair.Which)) }
+                }
+            }
+        }
+        It 'does not report its rows as removed or new (<How>)' -ForEach @(
+            @{ How = 'TimedOut'; Meta = @{ ModuleStatuses = @(@{ ModuleName = 'FileShares'; Status = 'Ready'; Outcome = 'TimedOut' }) } }
+            @{ How = 'Failed'; Meta = @{ ModuleStatuses = @(@{ ModuleName = 'FileShares'; Status = 'Ready'; Outcome = 'Failed' }) } }
+            @{ How = 'Excluded'; Meta = @{ ExcludedModules = @('FileShares') } }
+            @{ How = 'NoMetadata'; Meta = @{} }
+        ) {
+            $gap = New-ShareRun $How $Meta -NoShares
+            if ($How -eq 'NoMetadata') { Remove-Item -LiteralPath (Join-Path $gap 'evidence\collection-metadata.json') }
+            Assert-NotCompared $gap 'The FileShares check did not complete in the {0} run.'
+        }
+        It 'does not report its rows as removed or new when its data file is <_>' -ForEach 'missing', 'cut off' {
+            $gap = New-ShareRun "file $_" $Ran
+            $json = Join-Path $gap 'evidence\data\json\SmbShares.json'
+            if ($_ -eq 'missing') { Remove-Item -LiteralPath $json } else { Set-Content -LiteralPath $json -Value '[ { "Name": "Da' }
+            Assert-NotCompared $gap 'Its data file is missing or unreadable in the {0} run.'
+        }
+        It 'still reports them removed when the current run looked and found none' {
+            $none = New-FakeRunFolder -RunRoot (Join-Path $TestDrive 'gap\none') -ComputerName 'SRV1' -Datasets @{ SmbShares = @() } -DatasetVisibility @{ SmbShares = 'Both' } -ExtraMeta $Ran
+            $r = (Compare-DiscoveryRunPair -BaselineRunFolder $Full -CurrentRunFolder $none).DatasetResults | Where-Object { $_.DatasetName -eq 'SmbShares' }
+            $r.Supported | Should -BeTrue; @($r.Removed).Count | Should -Be 1
+        }
+        It 'still reports them removed when the check ran and the role is gone' {
+            $gone = New-ShareRun 'gone' @{ ModuleStatuses = @(@{ ModuleName = 'FileShares'; Status = 'NotApplicable'; Outcome = 'Skipped' }) } -NoShares
+            $report = New-DriftReport -BaselineRunFolder $Full -CurrentRunFolder $gone -OutputPath (Join-Path $TestDrive 'gap\out-gone')
+            $text = Get-Content -LiteralPath $report.ClientHtmlPath -Raw
+            $text | Should -Match '1 removed'; $text | Should -Not -Match 'Not everything could be compared'
+        }
+    }
+
+    It 'knows the module behind every dataset it can compare' {
+        foreach ($name in $script:DriftKeyMap.Keys) {
+            $module = $script:DriftModuleMap[$name]
+            Get-Content -LiteralPath (Join-Path $Root "modules\$module\$module.psm1") -Raw | Should -Match "Add-DataSet[^\r\n|]*-Name '$name'" -Because $name
+        }
+    }
 }
 
 Describe 'Compare-DiscoveryFleetRuns' {
@@ -183,6 +242,14 @@ Describe 'New-DriftReport (single-server and fleet)' {
         (Get-Content -LiteralPath $report.ClientHtmlPath -Raw) | Should -Match '1 new'
     }
 
+    It 'writes to -OutputPath when the script itself is run' {
+        $old = New-FakeRunFolder -RunRoot (Join-Path $TestDrive 'direct\old') -ComputerName 'SRV1' -Datasets @{ SmbShares = @(@{ Name = 'Data' }) }
+        $new = New-FakeRunFolder -RunRoot (Join-Path $TestDrive 'direct\new') -ComputerName 'SRV1' -Datasets @{ SmbShares = @(@{ Name = 'Data' }) }
+        $outPath = Join-Path $TestDrive 'direct-out'
+        & (Join-Path $PSScriptRoot '..\..\tools\Compare-DiscoveryRuns.ps1') -BaselineRunFolder $old -CurrentRunFolder $new -OutputPath $outPath 6>$null
+        @(Get-ChildItem -LiteralPath $outPath -File -ErrorAction SilentlyContinue).Count | Should -Be 5
+    }
+
     It 'a fleet-wide comparison rolls up every server into one model' {
         $baselineEng = Join-Path $TestDrive 'fleetreport-old'
         $currentEng = Join-Path $TestDrive 'fleetreport-new'
@@ -194,6 +261,19 @@ Describe 'New-DriftReport (single-server and fleet)' {
         $report = New-DriftReport -BaselineEngagementFolder $baselineEng -CurrentEngagementFolder $currentEng -OutputPath $outPath
         $report.ServerCount | Should -Be 2
         $report.TotalAdded | Should -Be 1
+    }
+
+    It 'calls a server by its run reference in the client files; only the internal report has the name' {
+        $eng = Join-Path $TestDrive 'names1'
+        $old = New-FakeRunFolder -RunRoot (Join-Path $eng 'old') -ComputerName 'SRV-A' -RunId 'aaaa1111-x' -Datasets @{ SmbShares = @(@{ Name = 'Data' }) } -DatasetVisibility @{ SmbShares = 'Both' }
+        $new = New-FakeRunFolder -RunRoot (Join-Path $eng 'new') -ComputerName 'SRV-A' -RunId 'bbbb2222-x' -Datasets @{ SmbShares = @(@{ Name = 'Data' }, @{ Name = 'New' }) } -DatasetVisibility @{ SmbShares = 'Both' }
+        $report = New-DriftReport -BaselineRunFolder $old -CurrentRunFolder $new -OutputPath (Join-Path $TestDrive 'names1-out')
+        foreach ($f in $report.ClientHtmlPath, $report.ClientMarkdownPath) {
+            $text = Get-Content -LiteralPath $f -Raw
+            $text | Should -Not -Match 'SRV-A'; $text | Should -Match 'bbbb2222'; $text | Should -Match '1 new'
+        }
+        $text = Get-Content -LiteralPath $report.HtmlPath -Raw
+        $text | Should -Match 'SRV-A'; $text | Should -Match 'bbbb2222'
     }
 
     It 'internal report never appears in the client-safe summary for an Internal-only dataset' {

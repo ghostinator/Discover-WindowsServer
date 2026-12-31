@@ -116,3 +116,16 @@ Describe 'Invoke-DiscoverWindowsServer' {
         }
     }
 }
+
+Describe 'README.md' {
+    It 'states the real number of <What>' -ForEach @(
+        @{ What = 'collectors'; File = 'default.discovery.json'; Key = 'collectorModuleOrder' }
+        @{ What = 'rules';      File = 'risk-rules.json';        Key = 'rules' }
+    ) {
+        $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+        $real = @((Get-Content -LiteralPath (Join-Path $root "config\$File") -Raw | ConvertFrom-Json).$Key).Count
+        $said = @([regex]::Matches((Get-Content -LiteralPath (Join-Path $root 'README.md') -Raw), "(\d+) $What") | ForEach-Object { [int]$_.Groups[1].Value })
+        $said.Count | Should -BeGreaterThan 0
+        @($said | Select-Object -Unique) | Should -Be @($real)
+    }
+}

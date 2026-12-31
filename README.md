@@ -14,9 +14,9 @@ work.
 - **One server or a whole fleet:** run it on a server, or point the GUI's **Fleet** tab at
   Active Directory or a subnet and scan dozens of servers from one console, with one combined
   report at the end. See [Fleet discovery](#fleet-discovery).
-- **33 collectors**, from AD, DNS, DHCP, SQL, ODBC, IIS, Exchange/SMTP relay, Hyper-V and
+- **34 collectors**, from AD, DNS, DHCP, SQL, ODBC, IIS, Exchange/SMTP relay, Hyper-V and
   clustering to file shares, printers, Entra Connect, line-of-business application stacks,
-  certificates, backup agents and licensing, plus a **risk engine with 176 rules** and an
+  certificates, backup agents and licensing, plus a **risk engine with 179 rules** and an
   **A–F readiness score** per server.
 - **Migration and decommission scoping:** SMTP relay clients from existing logs (never "unused"
   just because no evidence was found), application server/client version correlation across a
@@ -138,6 +138,8 @@ server (certificates issued, DHCP leases, web and WSUS requests, DNS queries, RA
 events, SQL and RDS sessions, running VMs) and reports `Active`, `Light/Occasional`,
 `No activity in window` or `Unknown`, with the evidence, the window and a confidence. Logs show use
 and never prove absence, so there is no "unused" verdict, and logging is never switched on for you.
+A quiet log counts only when it was switched on and reaches back over the whole window; otherwise
+the answer is `Unknown`.
 That makes it quick to see which roles need real migration work and which need a question to the client.
 
 <img src="docs/images/report-role-usage.png" width="900" alt="Internal dashboard report on the Role Usage page: a table with role, verdict, evidence, evidence source, last activity, window and confidence for Print, Certification Authority, IIS, DNS, NPS, SQL and RDS">
@@ -245,7 +247,8 @@ console and get **one combined report**. Everything runs from the GUI's **Fleet*
    - `fleet-rollup.html`: a combined risk register across all servers, print-friendly.
    - `fleet-dashboard-report.html`: the same, as an interactive dashboard with filterable tables.
    - `fleet-client-summary.html` / `.md`: the client-safe fleet summary, under the same safety
-     rules as the single-server client report.
+     rules as the single-server client report. It lists servers by reference code, not by name;
+     the **Client ref** column of the two reports above says which is which.
    - A per-server summary with each server's readiness grade, and the fleet average.
 5. **Compare vs another engagement** (optional): diff this fleet against an earlier scan of the
    same environment. See [Drift: what changed since last time](#drift-what-changed-since-last-time).
@@ -283,8 +286,11 @@ Re-scanning a client months later? `tools\Compare-DiscoveryRuns.ps1` (or Fleet's
 another engagement** button) compares two scans of the same server, or two whole fleet
 engagements, and reports what was added, removed or changed. It matches records by identity
 rather than diffing text, so a renamed share shows up as one changed row, and noise like a
-task's last-run time is ignored. Servers present on only one side are listed, not dropped.
-Output: `drift-report.html` / `.md` / `.json`, plus a client-safe `drift-client-summary.html` / `.md`.
+task's last-run time is ignored. Servers present on only one side are listed, not dropped. If a check
+did not complete in one of the scans, or its data file is missing, its data is listed as not compared,
+never as removed or new.
+Output: `drift-report.html` / `.md` / `.json`, plus a client-safe `drift-client-summary.html` / `.md`
+with counts only, and reference codes instead of server names.
 
 ```powershell
 .\tools\Compare-DiscoveryRuns.ps1 -BaselineRunFolder <older run folder> -CurrentRunFolder <newer run folder>
@@ -302,7 +308,7 @@ safe source for screenshots and sales demos.
 
 ## What it covers
 
-**33 collectors**, grouped:
+**34 collectors**, grouped:
 
 | Area | Collectors |
 |---|---|
@@ -310,7 +316,7 @@ safe source for screenshots and sales demos.
 | Platform | System inventory, roles & features, storage (including iSCSI), network configuration & connections, performance snapshot, Windows Update / patch posture, licensing |
 | Virtualization & HA | Hyper-V (VMs, disks, checkpoints, switches, unattached disks/ISOs), imported VMware/RMM inventory, failover clustering |
 | Applications & data | Installed applications with business-app fingerprinting, application stacks (Sage 300 CRE, Actian/Pervasive - config-driven), SQL Server, databases & ODBC, IIS, Exchange Server & SMTP relay evidence, file shares, DFS & migration readiness, printers, services & scheduled tasks, config-file dependency scan (Deep) |
-| Migration planning | Workload & target-capacity profile per server, decommission states, fleet correlations (stack versions, source/target capacity, references to retiring servers) - see [docs/MIGRATION-SCOPING.md](docs/MIGRATION-SCOPING.md) |
+| Migration planning | Workload & target-capacity profile per server, role usage evidence, decommission states, fleet correlations (stack versions, source/target capacity, references to retiring servers) - see [docs/MIGRATION-SCOPING.md](docs/MIGRATION-SCOPING.md) |
 | Security & operations | Security posture, event logs & audit policy, backup & DR, vendor / RMM / security agents, user profiles & user-context dependencies |
 
 **Modes:** **Fast** (the default) is quick scoping: primary role, obvious dependencies, major
@@ -323,10 +329,10 @@ collectors you pick. Every mode is read-only.
 `HyperVRefresh`, `Decommission`, `AzureMigration`, `AppMigration`, `CMMCReadiness`. The chosen type's
 most relevant findings lead the report. **Compliance lenses:** `CMMC` or `GeneralSecurity`.
 
-**Risk engine:** 176 rules turn the collected data into findings, each with a severity, a
+**Risk engine:** 179 rules turn the collected data into findings, each with a severity, a
 confidence level, its evidence, a normalized risk category (SMTP relay, Database migration, DNS
-cutover, ...) and whether it is safe for the client report. Each server gets an **A–F readiness score**. See
-[docs/RISK-SCORING.md](docs/RISK-SCORING.md).
+cutover, ...) and whether it is safe for the client report. Each server gets an **A–F readiness score**,
+marked `(incomplete)` when not every check ran. See [docs/RISK-SCORING.md](docs/RISK-SCORING.md).
 
 ## What you get
 
@@ -374,8 +380,9 @@ One command gates everything:
 
 It runs four layers and returns a single exit code — static contract self-check, an
 end-to-end output smoke test on synthetic data, an end-to-end run of the demo-fleet
-generator, and the Pester suite. A layer that cannot run reports `NOT RUN` rather than
-`PASS`, so a missing Pester install can never masquerade as a green build.
+generator, and the Pester suite. The exit code is 0 only when all four ran and passed. It is 1
+when something failed, and 2 when nothing failed but a layer did not run (`NOT RUN`: Pester is
+missing or skipped, or no test ran), so a missing Pester install can never pass as a green build.
 
 To enable the pre-commit hook (self-check + smoke test) once per clone:
 

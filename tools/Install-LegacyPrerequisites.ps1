@@ -14,8 +14,10 @@
       * It asks "Install <item>? [y/N]" for EACH item. Nothing is installed without an explicit yes.
         -Yes answers the questions in advance for unattended use; it still cannot restart anything.
       * It NEVER restarts the machine. Installers run with /norestart. If Windows reports that a
-        restart is pending, the script says so and stops there; you choose when to restart.
-      * Every downloaded file must carry a valid Microsoft Authenticode signature or it is refused.
+        restart is pending, before or after one of the installs, the script says so and stops there;
+        you choose when to restart. Only -IgnorePendingRestart makes it carry on.
+      * Every installer must carry a valid Authenticode signature by Microsoft Corporation itself,
+        or it is refused.
       * -PlanOnly changes nothing at all.
 
     Offline / no-internet servers: stage the two files on a share or USB and pass -SourceFolder.
@@ -34,6 +36,9 @@
     Show what would be done and exit. Makes no change.
 .PARAMETER Yes
     Pre-approve every install in the plan (unattended). Does not allow restarts.
+.PARAMETER IgnorePendingRestart
+    Install even though Windows has a restart pending. Without it nothing more is installed until
+    the machine has been restarted, and the exit code is 1 (as for any skipped or failed step).
 
 .EXAMPLE
     .\Install-LegacyPrerequisites.ps1 -PlanOnly
@@ -48,7 +53,8 @@ param(
     [string]$DownloadFolder = (Join-Path $env:TEMP 'dws-prereq'),
     [string]$PowerShellVersion = '7.4.20',
     [switch]$PlanOnly,
-    [switch]$Yes
+    [switch]$Yes,
+    [switch]$IgnorePendingRestart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,7 +129,8 @@ foreach ($it in $items) {
     Say ("     source  : {0}   ({1})" -f $src, $it.Size)
     Say ("     restart : {0}" -f $it.Restart)
 }
-if ($pending) { Say 'NOTE: Windows already has a restart pending from earlier changes. This script will not restart the machine.' Yellow }
+if ($pending) { Say 'NOTE: Windows already has a restart pending from earlier changes. This script will not restart the machine.' Yellow
+    if (-not $IgnorePendingRestart) { Say '      It installs nothing until that restart is done, unless -IgnorePendingRestart is given.' Yellow } }
 Say ''
 if ($PlanOnly) { Say '-PlanOnly: stopping here. No changes were made.' Green; return }
 
@@ -146,8 +153,10 @@ function Get-Installer($it) {
         }
     }
     $sig = Get-AuthenticodeSignature -FilePath $local
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') {
-        throw ("Refusing {0}: signature is '{1}' (signer: {2}). It was not run." -f $local, $sig.Status, $(if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { 'none' }))
+    $signer = $(if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { 'none' })
+    # The whole subject must be Microsoft's own: a valid certificate can also belong to some "Microsoft Partner Ltd".
+    if ($sig.Status -ne 'Valid' -or $signer -cnotmatch '^CN=Microsoft Corporation, (OU=[\w ]+, )?O=Microsoft Corporation, L=Redmond, S=Washington, C=US\z') {
+        throw ("Refusing {0}: signature is '{1}' (signer: {2}). It was not run." -f $local, $sig.Status, $signer)
     }
     Say ("Signature OK: {0} (Microsoft, {1} MB)" -f $it.File, [math]::Round((Get-Item $local).Length / 1MB, 1))
     return $local
@@ -166,6 +175,10 @@ function Read-ExitCode($code, $what) {
 # ---- 4. Do it, item by item ---------------------------------------------------
 $failed = $false
 foreach ($it in $items) {
+    if (($pending -or $script:restartPending) -and -not $IgnorePendingRestart) {
+        Say ("STOPPED before {0}: a restart is pending. Restart when it suits you, then run this script again." -f $it.Name) Yellow
+        $failed = $true; break
+    }
     if (-not (Confirm-Item $it)) { Say ("Skipped: {0}" -f $it.Name) Yellow; $failed = $true; continue }
     try {
         $file = Get-Installer $it
@@ -199,3 +212,4 @@ if ($ok) {
 }
 if ($failed) { Say 'One or more steps were skipped or failed; see above. Nothing was restarted.' Yellow }
 Say ("Log: {0}" -f $script:LogFile)
+if ($failed) { exit 1 }

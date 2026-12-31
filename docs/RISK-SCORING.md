@@ -26,7 +26,8 @@ separation keeps collectors simple and makes risk logic data-driven and auditabl
     SourceModule                = 'ServicesTasks'
     SourceDataset               = 'Services'
     RiskCategory                = 'Application compatibility'   # normalized risk-register category (1.1.0)
-    ClientSafe                  = $true           # may Title/WhyItMatters/question reach client reports?
+    ClientSafe                  = $true           # may Title/WhyItMatters reach client reports?
+    QuestionClientSafe          = $false          # may the question reach the client? only when the rule says so
     SourceServer                = 'APP01'          # the server the evidence came from (1.1.0)
 }
 ```
@@ -42,10 +43,15 @@ migration, Printer migration, Target capacity, Backup readiness, Unsupported sof
 decommissioning, Incomplete discovery, Group Policy dependency. `Category` itself is unchanged, so compliance lenses, the
 complexity rubric and the readiness subsections behave exactly as before.
 
-`ClientSafe` defaults to `true`. A rule with `"clientSafe": false` keeps its finding out of
-client headlines and its validation question out of the client interview pack. Evidence never
-reaches a client document whatever this says. Rule questions are written without IPs, accounts or
-paths so they can be shown to a client; specifics go in `evidenceTemplate`.
+`ClientSafe` covers the headline and defaults to `true`: title and why-it-matters are fixed text in
+the rule file. A rule with `"clientSafe": false` keeps its finding out of client headlines. Evidence
+never reaches a client document whatever this says.
+
+`QuestionClientSafe` covers the validation question and defaults to `false`. A question reaches the
+client only when the rule says `"clientSafe": true` **and** the text is exactly what the rule author
+wrote. A question with a `{Field}` token quotes the server, so it stays internal even on a marked rule;
+write a second, general question in the category's baseline (`ClientInterviewPack`) if the client should
+be asked. Leave the property out and the question is internal.
 
 All three columns are appended to `ScopingRisks` (CSV/JSON) after the original ones.
 
@@ -111,7 +117,8 @@ evaluator** — only these explicit, safe condition types:
 | Condition | Fires when |
 |---|---|
 | `datasetNotEmpty` | Dataset exists and has ≥ 1 row |
-| `datasetMissingOrEmpty` | Dataset absent or 0 rows (for *NotDetected*-style findings) |
+| `datasetEmpty` | Dataset exists with 0 rows: the check ran and found none (for *NotDetected*-style findings) |
+| `datasetMissingOrEmpty` | Dataset absent or 0 rows, so also when nobody looked (for "data unavailable" findings) |
 | `datasetRowCountAtLeast` | Row count ≥ `count` |
 | `anyRowFieldEquals` / `anyRowFieldNotEquals` | Any row's `field` (does not) equal `value` |
 | `anyRowFieldMatches` | Any row's `field` matches `pattern` (.NET regex) |

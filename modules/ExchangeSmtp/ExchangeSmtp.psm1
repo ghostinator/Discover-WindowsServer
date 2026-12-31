@@ -192,7 +192,7 @@ function Get-MessageTrackingClientSummary {
     }
     foreach ($f in $Files) {
         if ($sw.Elapsed.TotalSeconds -ge $TimeBudgetSeconds) { $truncated = $true; break }
-        try { [void](Read-DelimitedLogRecords -Path $f -OnRecord $on); $read++ } catch { $failed++ }
+        try { if ((Read-DelimitedLogRecords -Path $f -OnRecord $on) -lt 0) { $failed++ } else { $read++ } } catch { $failed++ }   # -1: no header, nothing could be parsed
     }
     $rows = foreach ($e in $agg.Values) {
         [pscustomobject]@{ ClientIp=$e.Ip; ConnectorId=$e.Connector; ClientHostname=$e.Host; MessagesReceived=$e.Msgs; FirstSeen=$e.First; LastSeen=$e.Last
@@ -244,7 +244,7 @@ function Get-SmtpReceiveProtocolSummary {
     }
     foreach ($f in $Files) {
         if ($sw.Elapsed.TotalSeconds -ge $TimeBudgetSeconds) { $truncated = $true; break }
-        try { [void](Read-DelimitedLogRecords -Path $f -OnRecord $on); $read++ } catch { $failed++ }
+        try { if ((Read-DelimitedLogRecords -Path $f -OnRecord $on) -lt 0) { $failed++ } else { $read++ } } catch { $failed++ }
     }
     $rows = foreach ($e in $agg.Values) {
         [pscustomobject]@{ ClientIp=$e.Ip; ConnectorId=$e.Connector; Sessions=$e.Sessions.Count; FirstSeen=$e.First; LastSeen=$e.Last; EhloIdentities=(@($e.Ehlo) -join ', ')
@@ -272,7 +272,7 @@ function Get-IisSmtpLogSummary {
         elseif ($m -match '^(?i)MAIL$') { $e.MailFrom++; $q = [string]$r['cs-uri-query']; if ($e.SampleFrom.Count -lt 3 -and $q -match '(?i)FROM:<?([^>+\s]*)') { [void]$e.SampleFrom.Add((Protect-EmailAddress -Address $Matches[1] -Sensitive $Sensitive)) } }
         elseif ($m -match '^(?i)RCPT$') { $e.RcptTo++ }
     }
-    foreach ($f in $Files) { try { [void](Read-DelimitedLogRecords -Path $f -OnRecord $on -Delimiter ' '); $read++ } catch { $failed++ } }
+    foreach ($f in $Files) { try { if ((Read-DelimitedLogRecords -Path $f -OnRecord $on -Delimiter ' ') -lt 0) { $failed++ } else { $read++ } } catch { $failed++ } }
     $rows = foreach ($e in $agg.Values) { [pscustomobject]@{ ClientIp=$e.Ip; ConnectorId='IIS SMTP service'; Sessions=$e.Connections; FirstSeen=$e.First; LastSeen=$e.Last; EhloIdentities=''; MailFromCount=$e.MailFrom; RcptToCount=$e.RcptTo; AcceptedMessages=$e.MailFrom; RejectedResponses=0; SampleMailFrom=(@($e.SampleFrom) -join '; ') } }
     return @{ Rows=@($rows); RecordsRead=$stats.Records; FilesRead=$read; FilesFailed=$failed; OldestRecord=$stats.Oldest; NewestRecord=$stats.Newest; Truncated=$false }
 }
@@ -318,11 +318,12 @@ function Get-SmtpRelayAssessment {
         Pure: the evidence condition behind the client list. Never concludes "unused": the best
         possible outcome is 'No SMTP usage found in available logs', and its recommendation still
         depends on how many days of evidence actually existed and whether connector logging was on.
+        -EvidenceIncomplete: some logs, or the settings that say where they are, were not read.
     #>
     param(
         [bool]$ExchangeInstalled, [bool]$CmdletsAvailable, [object[]]$ReceiveConnectors = @(), $TrackingEnabled = $null,
         [int]$TrackingFiles = 0, [int]$ProtocolFiles = 0, [int]$FilesInWindow = 0, [int]$FilesFailed = 0, [bool]$PermissionDenied = $false,
-        [int]$ConfirmedClients = 0, [int]$PossibleClients = 0, [int]$LookbackDays = 7, [double]$CoverageDays = 0, $RetentionDays = $null
+        [int]$ConfirmedClients = 0, [int]$PossibleClients = 0, [int]$LookbackDays = 7, [double]$CoverageDays = 0, $RetentionDays = $null, [bool]$EvidenceIncomplete = $false
     )
     $conditions = [System.Collections.Generic.List[string]]::new()
     if ($ExchangeInstalled -and -not $CmdletsAvailable) { $conditions.Add('Exchange cmdlets unavailable') }
@@ -333,9 +334,12 @@ function Get-SmtpRelayAssessment {
     if (($TrackingFiles + $ProtocolFiles) -eq 0 -and -not $PermissionDenied) { $conditions.Add('Logs unavailable') }
     elseif ($FilesInWindow -eq 0 -and ($TrackingFiles + $ProtocolFiles) -gt 0) { $conditions.Add('Logs aged out') }
     if ($null -ne $RetentionDays -and [double]$RetentionDays -lt $LookbackDays) { $conditions.Add('Logs aged out') }
+    # Clients missing from partly read evidence may be in the part that was not read.
+    $incomplete = $EvidenceIncomplete -or $FilesFailed -gt 0 -or ($ExchangeInstalled -and -not $CmdletsAvailable)
+    if ($incomplete) { $conditions.Add('Log evidence incomplete') }
     if ($ConfirmedClients -gt 0) { $conditions.Add('Confirmed active SMTP client') }
     elseif ($PossibleClients -gt 0) { $conditions.Add('Possible SMTP client requiring validation') }
-    elseif ($FilesInWindow -gt 0) { $conditions.Add('No SMTP usage found in available logs') }
+    elseif ($FilesInWindow -gt 0 -and -not $incomplete) { $conditions.Add('No SMTP usage found in available logs') }
     $unique = @($conditions | Select-Object -Unique)
 
     $status = if ($ConfirmedClients -gt 0) { 'Confirmed active SMTP client' }
@@ -344,12 +348,13 @@ function Get-SmtpRelayAssessment {
               elseif ($unique -contains 'Logs unavailable') { 'Logs unavailable' }
               elseif ($unique -contains 'Logs aged out' -and $FilesInWindow -eq 0) { 'Logs aged out' }
               elseif ($noLogConnectors.Count -gt 0) { 'Protocol logging disabled on the relevant connector' }
+              elseif ($incomplete) { 'Log evidence incomplete' }
               else { 'No SMTP usage found in available logs' }
     $rec = [System.Collections.Generic.List[string]]::new()
     if ($ConfirmedClients -gt 0) { $rec.Add('Active relay dependency found'); $rec.Add('Migrate device or application to another SMTP method') }
     if ($PossibleClients -gt 0) { $rec.Add('Client IP requires identification') }
     if ($noLogConnectors.Count -gt 0 -or $TrackingEnabled -eq $false) { $rec.Add('Connector logging not sufficient') }
-    if ($CoverageDays -lt 14 -or $status -in @('Logs unavailable','Logs aged out','Permission failure','Protocol logging disabled on the relevant connector')) { $rec.Add('Observation window recommended') }
+    if ($CoverageDays -lt 14 -or $status -in @('Logs unavailable','Logs aged out','Permission failure','Protocol logging disabled on the relevant connector','Log evidence incomplete')) { $rec.Add('Observation window recommended') }
     if ($status -eq 'No SMTP usage found in available logs' -and $rec.Count -eq 0) { $rec.Add('Safe to continue decommission review') }
     [pscustomobject]@{
         Status=$status; Conditions=($unique -join '; '); Recommendation=(@($rec | Select-Object -Unique) -join '; ')
@@ -366,6 +371,7 @@ function Get-ExchangeCmdletInventory {
         Runs the Exchange Get-* cmdlets in a Windows PowerShell child with the locally registered
         management snap-in (works the same under PowerShell 7). Every value is flattened to text
         so the result survives JSON. Returns $null when the snap-in is missing or the call fails.
+        .Errors names each query that failed: its data is unknown, not empty.
     #>
     param([int]$TimeoutSeconds = 240)
     $script = @'
@@ -377,31 +383,39 @@ if (-not $sn) { return [pscustomobject]@{ CmdletsAvailable=$false; Error='Exchan
 Add-PSSnapin $sn.Name -ErrorAction Stop
 $me = $env:COMPUTERNAME
 function J($x) { (@($x) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }) -join '; ' }
-function T($sb) { try { & $sb } catch { @() } }
+# Every failed query is recorded by name, so an empty answer never hides a failed one.
+$errs = New-Object System.Collections.ArrayList
+function T($name, $sb) { try { & $sb } catch { [void]$errs.Add([pscustomobject]@{ Query=$name; Error=[string]$_.Exception.Message }) } }
 if (-not (Get-Command Get-ExchangeServer -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ CmdletsAvailable=$false; Error=("snap-in {0} loaded but exposes no Exchange cmdlets" -f $sn.Name) } }
-$srv = T { Get-ExchangeServer -Identity $me -ErrorAction Stop }
-$ts = T { if (Get-Command Get-TransportService -ErrorAction SilentlyContinue) { Get-TransportService -Identity $me -ErrorAction Stop } else { Get-TransportServer -Identity $me -ErrorAction Stop } }
-$fe = T { Get-FrontendTransportService -Identity $me -ErrorAction Stop }
-$mb = T { Get-MailboxTransportService -Identity $me -ErrorAction Stop }
+$srv = T 'Get-ExchangeServer' { Get-ExchangeServer -Identity $me -ErrorAction Stop }
+$ts = T 'Get-TransportService' { if (Get-Command Get-TransportService -ErrorAction SilentlyContinue) { Get-TransportService -Identity $me -ErrorAction Stop } else { Get-TransportServer -Identity $me -ErrorAction Stop } }
+# Exchange 2010 and Edge servers do not have these two services, so a missing cmdlet is not a failure here.
+$fe = T 'Get-FrontendTransportService' { if (Get-Command Get-FrontendTransportService -ErrorAction SilentlyContinue) { Get-FrontendTransportService -Identity $me -ErrorAction Stop } }
+$mb = T 'Get-MailboxTransportService' { if (Get-Command Get-MailboxTransportService -ErrorAction SilentlyContinue) { Get-MailboxTransportService -Identity $me -ErrorAction Stop } }
+$rcv = @(T 'Get-ReceiveConnector' { Get-ReceiveConnector -Server $me -ErrorAction Stop })
 $anon = @{}
-foreach ($rc in @(T { Get-ReceiveConnector -Server $me -ErrorAction Stop })) {
-    $anon[[string]$rc.Identity] = [bool](@(T { Get-ADPermission -Identity $rc.Identity -ErrorAction Stop | Where-Object { [string]$_.ExtendedRights -match 'Accept-Any-Recipient' -and [string]$_.User -match 'ANONYMOUS' -and -not $_.Deny } }).Count -gt 0)
+foreach ($rc in $rcv) {
+    $n = $errs.Count
+    $hit = @(T 'Get-ADPermission' { Get-ADPermission -Identity $rc.Identity -ErrorAction Stop | Where-Object { [string]$_.ExtendedRights -match 'Accept-Any-Recipient' -and [string]$_.User -match 'ANONYMOUS' -and -not $_.Deny } })
+    # A connector whose permissions could not be read may be an open relay: Unknown, never False.
+    $anon[[string]$rc.Identity] = $(if ($hit.Count -gt 0) { 'True' } elseif ($errs.Count -gt $n) { 'Unknown' } else { 'False' })
 }
 [pscustomobject]@{
     CmdletsAvailable=$true; SnapIn=$sn.Name
     Server=@($srv | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; Edition=[string]$_.Edition; AdminDisplayVersion=[string]$_.AdminDisplayVersion; ServerRole=[string]$_.ServerRole; Site=[string]$_.Site } })
-    Receive=@(T { Get-ReceiveConnector -Server $me -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; Identity=[string]$_.Identity; Enabled=[string]$_.Enabled; TransportRole=[string]$_.TransportRole; Bindings=(J $_.Bindings); RemoteIPRanges=(J $_.RemoteIPRanges); PermissionGroups=[string]$_.PermissionGroups; AuthMechanism=[string]$_.AuthMechanism; Fqdn=[string]$_.Fqdn; Banner=[string]$_.Banner; ProtocolLoggingLevel=[string]$_.ProtocolLoggingLevel; AnonymousRelay=[string]$anon[[string]$_.Identity] } })
-    Send=@(T { Get-SendConnector -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; Enabled=[string]$_.Enabled; AddressSpaces=(J $_.AddressSpaces); SmartHosts=(J $_.SmartHosts); SourceTransportServers=(J $_.SourceTransportServers); DNSRoutingEnabled=[string]$_.DNSRoutingEnabled; Fqdn=[string]$_.Fqdn; ProtocolLoggingLevel=[string]$_.ProtocolLoggingLevel; RequireTLS=[string]$_.RequireTLS } })
-    Accepted=@(T { Get-AcceptedDomain -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ DomainName=[string]$_.DomainName; DomainType=[string]$_.DomainType; Default=[string]$_.Default } })
-    Remote=@(T { Get-RemoteDomain -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; DomainName=[string]$_.DomainName; IsInternal=[string]$_.IsInternal; TargetDeliveryDomain=[string]$_.TargetDeliveryDomain } })
-    Hybrid=@(T { Get-HybridConfiguration -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Domains=(J $_.Domains); Features=(J $_.Features); OnPremisesSmartHost=[string]$_.OnPremisesSmartHost; SendingTransportServers=(J $_.SendingTransportServers); ReceivingTransportServers=(J $_.ReceivingTransportServers); EdgeTransportServers=(J $_.EdgeTransportServers) } })
-    Certs=@(T { Get-ExchangeCertificate -Server $me -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Thumbprint=[string]$_.Thumbprint; Subject=[string]$_.Subject; Services=[string]$_.Services; NotAfter=[string]$_.NotAfter; IsSelfSigned=[string]$_.IsSelfSigned; CertificateDomains=(J $_.CertificateDomains) } })
-    Queues=@(T { Get-Queue -Server $me -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Identity=[string]$_.Identity; DeliveryType=[string]$_.DeliveryType; Status=[string]$_.Status; MessageCount=[string]$_.MessageCount; NextHopDomain=[string]$_.NextHopDomain } })
+    Receive=@($rcv | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; Identity=[string]$_.Identity; Enabled=[string]$_.Enabled; TransportRole=[string]$_.TransportRole; Bindings=(J $_.Bindings); RemoteIPRanges=(J $_.RemoteIPRanges); PermissionGroups=[string]$_.PermissionGroups; AuthMechanism=[string]$_.AuthMechanism; Fqdn=[string]$_.Fqdn; Banner=[string]$_.Banner; ProtocolLoggingLevel=[string]$_.ProtocolLoggingLevel; AnonymousRelay=[string]$anon[[string]$_.Identity] } })
+    Send=@(T 'Get-SendConnector' { Get-SendConnector -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; Enabled=[string]$_.Enabled; AddressSpaces=(J $_.AddressSpaces); SmartHosts=(J $_.SmartHosts); SourceTransportServers=(J $_.SourceTransportServers); DNSRoutingEnabled=[string]$_.DNSRoutingEnabled; Fqdn=[string]$_.Fqdn; ProtocolLoggingLevel=[string]$_.ProtocolLoggingLevel; RequireTLS=[string]$_.RequireTLS } })
+    Accepted=@(T 'Get-AcceptedDomain' { Get-AcceptedDomain -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ DomainName=[string]$_.DomainName; DomainType=[string]$_.DomainType; Default=[string]$_.Default } })
+    Remote=@(T 'Get-RemoteDomain' { Get-RemoteDomain -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Name=[string]$_.Name; DomainName=[string]$_.DomainName; IsInternal=[string]$_.IsInternal; TargetDeliveryDomain=[string]$_.TargetDeliveryDomain } })
+    Hybrid=@(T 'Get-HybridConfiguration' { Get-HybridConfiguration -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Domains=(J $_.Domains); Features=(J $_.Features); OnPremisesSmartHost=[string]$_.OnPremisesSmartHost; SendingTransportServers=(J $_.SendingTransportServers); ReceivingTransportServers=(J $_.ReceivingTransportServers); EdgeTransportServers=(J $_.EdgeTransportServers) } })
+    Certs=@(T 'Get-ExchangeCertificate' { Get-ExchangeCertificate -Server $me -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Thumbprint=[string]$_.Thumbprint; Subject=[string]$_.Subject; Services=[string]$_.Services; NotAfter=[string]$_.NotAfter; IsSelfSigned=[string]$_.IsSelfSigned; CertificateDomains=(J $_.CertificateDomains) } })
+    Queues=@(T 'Get-Queue' { Get-Queue -Server $me -ErrorAction Stop } | ForEach-Object { [pscustomobject]@{ Identity=[string]$_.Identity; DeliveryType=[string]$_.DeliveryType; Status=[string]$_.Status; MessageCount=[string]$_.MessageCount; NextHopDomain=[string]$_.NextHopDomain } })
     Logs=@(
         @($ts | ForEach-Object { [pscustomobject]@{ Service='Transport'; MessageTrackingLogEnabled=[string]$_.MessageTrackingLogEnabled; MessageTrackingLogPath=[string]$_.MessageTrackingLogPath; MessageTrackingLogMaxAge=[string]$_.MessageTrackingLogMaxAge; ReceiveProtocolLogPath=[string]$_.ReceiveProtocolLogPath; ReceiveProtocolLogMaxAge=[string]$_.ReceiveProtocolLogMaxAge; SendProtocolLogPath=[string]$_.SendProtocolLogPath } })
         @($fe | ForEach-Object { [pscustomobject]@{ Service='FrontendTransport'; MessageTrackingLogEnabled=''; MessageTrackingLogPath=''; MessageTrackingLogMaxAge=''; ReceiveProtocolLogPath=[string]$_.ReceiveProtocolLogPath; ReceiveProtocolLogMaxAge=[string]$_.ReceiveProtocolLogMaxAge; SendProtocolLogPath=[string]$_.SendProtocolLogPath } })
         @($mb | ForEach-Object { [pscustomobject]@{ Service='MailboxTransport'; MessageTrackingLogEnabled=''; MessageTrackingLogPath=''; MessageTrackingLogMaxAge=''; ReceiveProtocolLogPath=[string]$_.ReceiveProtocolLogPath; ReceiveProtocolLogMaxAge=[string]$_.ReceiveProtocolLogMaxAge; SendProtocolLogPath=[string]$_.SendProtocolLogPath } })
     )
+    Errors=@($errs)   # last: the queries above add to it
 }
 '@
     return Invoke-WindowsPowerShellJson -Script $script -TimeoutSeconds $TimeoutSeconds
@@ -419,16 +433,16 @@ function ConvertTo-DaysFromTimeSpanText {
 function Get-RecentLogFiles {
     <# Newest-first log files under the given folders (non-recursive per folder), capped. Splits in-window vs older. #>
     param([string[]]$Folders = @(), [string]$Filter = '*.log', [datetime]$Since, [int]$MaxFiles = 200)
-    $all = [System.Collections.Generic.List[object]]::new(); $denied = $false
+    $all = [System.Collections.Generic.List[object]]::new(); $denied = $false; $failed = ''
     foreach ($d in @($Folders | Where-Object { $_ } | Select-Object -Unique)) {
         try {
-            if (-not (Test-Path -LiteralPath $d)) { continue }
+            if (-not (Test-Path -LiteralPath $d -ErrorAction Stop)) { continue }
             foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter $Filter -File -ErrorAction Stop)) { $all.Add($f) }
-        } catch [System.UnauthorizedAccessException] { $denied = $true } catch { if ($_.Exception.Message -match '(?i)denied') { $denied = $true } }
+        } catch [System.UnauthorizedAccessException] { $denied = $true } catch { if ($_.Exception.Message -match '(?i)denied') { $denied = $true } else { $failed = $_.Exception.Message } }
     }
     $sorted = @($all | Sort-Object LastWriteTime -Descending)
     $inWindow = @($sorted | Where-Object { $_.LastWriteTime -ge $Since } | Select-Object -First $MaxFiles)
-    return @{ All=$sorted; InWindow=$inWindow; Denied=$denied; Capped=[bool](@($sorted | Where-Object { $_.LastWriteTime -ge $Since }).Count -gt $MaxFiles) }
+    return @{ All=$sorted; InWindow=$inWindow; Denied=$denied; Failed=$failed; Capped=[bool](@($sorted | Where-Object { $_.LastWriteTime -ge $Since }).Count -gt $MaxFiles) }
 }
 
 function Invoke-DiscoveryCollection {
@@ -456,15 +470,26 @@ function Invoke-DiscoveryCollection {
         }
         $vi = Get-ExchangeVersionInfo -Version $install.Version
         $srv = if ($inv -and $inv.CmdletsAvailable) { @($inv.Server)[0] } else { $null }
+        # What a failed query would have returned is unknown (blank or 'Unknown'), never "none".
+        $failedQ = @(if ($inv -and $inv.CmdletsAvailable) { $inv.Errors | Where-Object { $_ } | Group-Object Query })
+        foreach ($q in $failedQ) { Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message ("Exchange query {0} failed ({1} time(s)); its results are unknown, not empty." -f $q.Name, $q.Count) -Impact 'Partial Exchange inventory' -Reason ([string]$q.Group[0].Error) | Out-Null }
+        $wasRead = { param($n) [bool]($inv -and $inv.CmdletsAvailable -and $n -notin $failedQ.Name) }
+        $rcvRead = & $wasRead 'Get-ReceiveConnector'
+        $unread = @(if ($rcvRead) { $inv.Receive | Where-Object { $_ -and $_.AnonymousRelay -notin 'True','False' } })
         $out.ExchangeServer = @([pscustomobject]@{
             ServerName=$env:COMPUTERNAME; ProductName=$vi.ProductName; Version=$install.Version; AdminDisplayVersion=$(if ($srv) { $srv.AdminDisplayVersion } else { '' })
             Edition=$(if ($srv) { $srv.Edition } else { '' }); ServerRole=$(if ($srv) { $srv.ServerRole } else { '' }); ConfiguredRoles=($install.Roles -join ', ')
             ManagementToolsOnly=[bool](@($install.Roles | Where-Object { $_ -ne 'AdminTools' }).Count -eq 0); InstallPath=$install.InstallPath
             SupportEnd=$vi.SupportEnd; IsUnsupportedVersion=$vi.IsUnsupported; CmdletsAvailable=[bool]($inv -and $inv.CmdletsAvailable)
-            HybridConfigured=[bool]($inv -and $inv.CmdletsAvailable -and @($inv.Hybrid).Count -gt 0)
-            ReceiveConnectorCount=$(if ($inv -and $inv.CmdletsAvailable) { @($inv.Receive).Count } else { $null })
-            AnonymousRelayConnectors=$(if ($inv -and $inv.CmdletsAvailable) { (@($inv.Receive | Where-Object { $_.AnonymousRelay -eq 'True' } | ForEach-Object { $_.Name }) -join ', ') } else { '' })
+            HybridConfigured=$(if (& $wasRead 'Get-HybridConfiguration') { [bool](@($inv.Hybrid).Count -gt 0) } else { $null })
+            ReceiveConnectorCount=$(if ($rcvRead) { @($inv.Receive).Count } else { $null })
+            AnonymousRelayConnectors=$(if ($rcvRead) { (@($inv.Receive | Where-Object { $_.AnonymousRelay -eq 'True' } | ForEach-Object { $_.Name }) + @($unread | ForEach-Object { "$($_.Name) (Unknown)" }) -join ', ') } else { 'Unknown' })
+            FailedQueries=($failedQ.Name -join ', ')
         })
+        # A server with only the management tools has no connectors of its own to check.
+        if ((-not $rcvRead -or $unread.Count) -and -not ($install.Roles -and -not @($install.Roles -ne 'AdminTools'))) {
+            Add-Unknown -Context $Context -Module 'ExchangeSmtp' -Unknown $(if ($rcvRead) { "Anonymous relay could not be checked on $($unread.Count) of $(@($inv.Receive).Count) receive connector(s)." } else { 'Anonymous relay could not be checked: the receive connectors were not readable.' }) -WhyItMatters 'A connector that relays without sign-in can be abused to send mail, and devices may depend on it.' -RecommendedValidationQuestion 'Which receive connectors on this server accept mail for any recipient without sign-in?' | Out-Null
+        }
         if ($inv -and $inv.CmdletsAvailable) {
             $out.ExchangeReceiveConnectors = @($inv.Receive | Where-Object { $_ }); $out.ExchangeSendConnectors = @($inv.Send | Where-Object { $_ })
             $out.ExchangeAcceptedDomains = @($inv.Accepted | Where-Object { $_ }); $out.ExchangeRemoteDomains = @($inv.Remote | Where-Object { $_ })
@@ -491,18 +516,23 @@ function Invoke-DiscoveryCollection {
     }
     $trk = Get-RecentLogFiles -Folders $trackingDirs -Filter 'MSGTRK*.LOG' -Since $since -MaxFiles $maxFiles
     $prt = Get-RecentLogFiles -Folders $protocolDirs -Filter 'RECV*.LOG' -Since $since -MaxFiles $maxFiles
-    $iisSmtp = @{ All=@(); InWindow=@(); Denied=$false; Capped=$false }
+    $iisSmtp = @{ All=@(); InWindow=@(); Denied=$false; Failed=''; Capped=$false }
+    # Which log files exist, and whether a connector logs at all, comes from these queries.
+    $incomplete = [bool]($failedQ | Where-Object { $_.Name -match 'Transport|ReceiveConnector' })
     if (@($svcRows | Where-Object { $_.Name -eq 'SMTPSVC' }).Count) {
         $iisDirs = @(Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'System32\LogFiles') -Directory -Filter 'SmtpSvc*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
         $iisSmtp = Get-RecentLogFiles -Folders $iisDirs -Filter '*.log' -Since $since -MaxFiles $maxFiles
-        if ($iisDirs.Count -eq 0) { Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message 'IIS SMTP service present but no SmtpSvc log folder found; IIS SMTP logging may be disabled.' | Out-Null }
+        if ($iisDirs.Count -eq 0) { $incomplete = $true; Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message 'IIS SMTP service present but no SmtpSvc log folder found; IIS SMTP logging may be disabled.' | Out-Null }
     }
-    foreach ($set in @($trk, $prt, $iisSmtp)) { if ($set.Capped) { Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message ("More than {0} log files fell inside the {1}-day window; only the newest {0} were analysed." -f $maxFiles, $days) -Impact 'Older days in the window not analysed' | Out-Null } }
+    foreach ($set in @($trk, $prt, $iisSmtp)) { if ($set.Failed) { $incomplete = $true; Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message 'An SMTP log folder could not be listed.' -Impact 'Partial SMTP evidence' -Reason $set.Failed | Out-Null } }
+    foreach ($set in @($trk, $prt, $iisSmtp)) { if ($set.Capped) { $incomplete = $true; Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message ("More than {0} log files fell inside the {1}-day window; only the newest {0} were analysed." -f $maxFiles, $days) -Impact 'Older days in the window not analysed' | Out-Null } }
 
     $tSum = Get-MessageTrackingClientSummary -Files @($trk.InWindow | ForEach-Object { $_.FullName }) -Since $since -Sensitive $sensitive -TimeBudgetSeconds $budget
     $pSum = Get-SmtpReceiveProtocolSummary -Files @($prt.InWindow | ForEach-Object { $_.FullName }) -Since $since -Sensitive $sensitive -TimeBudgetSeconds $budget
     $iSum = Get-IisSmtpLogSummary -Files @($iisSmtp.InWindow | ForEach-Object { $_.FullName }) -Since $since -Sensitive $sensitive
-    foreach ($s in @($tSum, $pSum)) { if ($s.Truncated) { Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message ("SMTP log analysis stopped at its {0}s time budget; client counts are a lower bound." -f $budget) -Impact 'Partial SMTP evidence' | Out-Null } }
+    $filesFailed = $tSum.FilesFailed + $pSum.FilesFailed + $iSum.FilesFailed
+    if ($filesFailed) { Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message ("{0} SMTP log file(s) in the window could not be read; clients seen only there are missing from the list." -f $filesFailed) -Impact 'Partial SMTP evidence' | Out-Null }
+    foreach ($s in @($tSum, $pSum)) { if ($s.Truncated) { $incomplete = $true; Add-Limitation -Context $Context -Module 'ExchangeSmtp' -Message ("SMTP log analysis stopped at its {0}s time budget; client counts are a lower bound." -f $budget) -Impact 'Partial SMTP evidence' | Out-Null } }
     $selfIps = @(try { [System.Net.Dns]::GetHostAddresses($env:COMPUTERNAME) | ForEach-Object { [string]$_ } } catch { })
     $clients = Merge-SmtpRelayEvidence -TrackingRows $tSum.Rows -ProtocolRows (@($pSum.Rows) + @($iSum.Rows)) -SelfIps $selfIps
     foreach ($c in $clients) {
@@ -520,7 +550,7 @@ function Invoke-DiscoveryCollection {
     if ($trackSetting.Count) { $retention = ConvertTo-DaysFromTimeSpanText -Text $trackSetting[0].MessageTrackingLogMaxAge }
     $a = Get-SmtpRelayAssessment -ExchangeInstalled $exInstalled -CmdletsAvailable ([bool]($inv -and $inv.CmdletsAvailable)) -ReceiveConnectors @($out.ExchangeReceiveConnectors) -TrackingEnabled $trackEnabled `
         -TrackingFiles @($trk.All).Count -ProtocolFiles (@($prt.All).Count + @($iisSmtp.All).Count) -FilesInWindow (@($trk.InWindow).Count + @($prt.InWindow).Count + @($iisSmtp.InWindow).Count) `
-        -FilesFailed ($tSum.FilesFailed + $pSum.FilesFailed + $iSum.FilesFailed) -PermissionDenied ([bool]($trk.Denied -or $prt.Denied -or $iisSmtp.Denied)) `
+        -FilesFailed $filesFailed -EvidenceIncomplete $incomplete -PermissionDenied ([bool]($trk.Denied -or $prt.Denied -or $iisSmtp.Denied)) `
         -ConfirmedClients @($clients | Where-Object { $_.Confidence -eq 'Confirmed' }).Count -PossibleClients @($clients | Where-Object { $_.Confidence -eq 'Possible' }).Count `
         -LookbackDays $days -CoverageDays $coverage -RetentionDays $retention
 
@@ -550,7 +580,7 @@ function Invoke-DiscoveryCollection {
         CmdletsAvailable=[bool]($inv -and $inv.CmdletsAvailable); MessageTrackingEnabled=$(if ($null -eq $trackEnabled) { 'Unknown' } else { [string]$trackEnabled }); MessageTrackingRetentionDays=$retention
         Status=$a.Status; Conditions=$a.Conditions; Recommendation=$a.Recommendation; UsageProvenUnused=$a.UsageProvenUnused
         ConnectorsWithoutProtocolLogging=$a.ConnectorsWithoutProtocolLogging; LookbackDays=$days; EvidenceCoverageDays=$a.EvidenceCoverageDays
-        TrackingFilesAnalysed=$tSum.FilesRead; ProtocolFilesAnalysed=($pSum.FilesRead + $iSum.FilesRead); FilesFailed=($tSum.FilesFailed + $pSum.FilesFailed + $iSum.FilesFailed)
+        TrackingFilesAnalysed=$tSum.FilesRead; ProtocolFilesAnalysed=($pSum.FilesRead + $iSum.FilesRead); FilesFailed=$filesFailed
         RecordsInWindow=($tSum.RecordsRead + $pSum.RecordsRead + $iSum.RecordsRead); ConfirmedClients=$a.ConfirmedClients; PossibleClients=$a.PossibleClients
         SensitiveEvidenceIncluded=$sensitive; RawLogsCopied=$copied; RawLogCopyPath=$(if ($copied) { 'evidence\raw\exchange-logs' } else { '' })
     })

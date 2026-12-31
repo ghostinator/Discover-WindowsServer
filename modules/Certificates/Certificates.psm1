@@ -19,18 +19,29 @@ function Test-DiscoveryPrerequisites {
     [pscustomobject]@{ ModuleName='Certificates'; CanRun=$true; Status='Ready'; Reason=''; Limitations=@() }
 }
 
-# Pure: summarises `certutil -view -out "Request.SubmittedWhen,CertificateTemplate" csv` output
-# (issued requests only). Counts and template names only - never subjects or requesters.
+# Pure: summarises `certutil -view -out "Request.SubmittedWhen,Request.Disposition,CertificateTemplate" csv`.
+# Counts and template names only - never subjects or requesters. Dispositions print as "20 -- Issued":
+#   20 issued, 21 revoked (it was issued first, so it counts as issued), 15-17 the CA's own certificates
+#   (not use). Anything else - 9 pending, 30 failed, 31 denied - is a request that got no certificate.
 function ConvertTo-CaIssuanceSummary {
     param([string[]]$Lines, [datetime]$Now = (Get-Date))
     $dates = [System.Collections.Generic.List[datetime]]::new(); $tpl = @{}
+    $header = $false; $revoked = 0; $unissued = 0; $unreadable = 0
     foreach ($l in $Lines) {
-        if ($l -notmatch '^"([^"]*)","([^"]*)"') { continue }
+        if ($l -notmatch '^"([^"]*)","([^"]*)","([^"]*)"') { continue }
+        $when = $Matches[1]; $disp = $Matches[2]; $t = $Matches[3]
+        if (-not $header) { $header = $true; continue }   # the localized header always comes first, even with no rows
         $d = [datetime]::MinValue
-        if (-not [datetime]::TryParse($Matches[1], [ref]$d)) { continue }   # header row / unparsable
-        $dates.Add($d); $t = $Matches[2]; if (-not $t) { $t = '(none)' }; $tpl[$t] = 1 + [int]$tpl[$t]
+        if (-not [datetime]::TryParse($when, [ref]$d) -or $disp -notmatch '^\s*(\d+)') { $unreadable++; continue }
+        $code = [int]$Matches[1]
+        if ($code -in 15, 16, 17) { continue }
+        if ($code -notin 20, 21) { $unissued++; continue }
+        if ($code -eq 21) { $revoked++ }
+        $dates.Add($d); if (-not $t) { $t = '(none)' }; $tpl[$t] = 1 + [int]$tpl[$t]
     }
     [pscustomobject]@{
+        HeaderSeen = $header; UnreadableRows = $unreadable
+        RevokedInLookback = $revoked; UnissuedInLookback = $unissued
         IssuedInLookback = $dates.Count
         Issued30d  = @($dates | Where-Object { $_ -ge $Now.AddDays(-30) }).Count
         Issued90d  = @($dates | Where-Object { $_ -ge $Now.AddDays(-90) }).Count
@@ -59,7 +70,7 @@ function Invoke-DiscoveryCollection {
                         NotBefore=(Normalize-DateTime $c.NotBefore); NotAfter=(Normalize-DateTime $c.NotAfter)
                         EnhancedKeyUsage=$eku; HasPrivateKey=([bool]$c.HasPrivateKey)
                         SelfSigned=([bool]($c.Subject -eq $c.Issuer))
-                        ExpiringSoon=([bool]($c.NotAfter -le $now.AddDays(90)))
+                        Expired=([bool]($c.NotAfter -le $now)); ExpiringSoon=([bool]($c.NotAfter -gt $now -and $c.NotAfter -le $now.AddDays(90)))
                         DaysUntilExpiry=([int]([math]::Round(($c.NotAfter - $now).TotalDays,0)))
                     })
                 } catch { }
@@ -108,17 +119,23 @@ function Invoke-DiscoveryCollection {
     $usage = [System.Collections.Generic.List[object]]::new()
     if ($ca.Count -gt 0) {
         $lookback = 365
-        $row = [ordered]@{ CAName=$ca[0].CAName; LookbackDays=$lookback; Status='Unavailable'; IssuedInLookback=$null; Issued30d=$null; Issued90d=$null; LastIssued=''; TopTemplates=''; Reason='' }
+        $row = [ordered]@{ CAName=$ca[0].CAName; LookbackDays=$lookback; Status='Unavailable'; IssuedInLookback=$null; Issued30d=$null; Issued90d=$null; RevokedInLookback=$null; UnissuedInLookback=$null; LastIssued=''; TopTemplates=''; Reason='' }
         try {
             if ($ca[0].ServiceStatus -ne 'Running') { $row.Reason = "CertSvc is $($ca[0].ServiceStatus); CA database not queried." }
             else {
                 $since = (Get-Date).AddDays(-$lookback).ToString('d')   # certutil parses dates in the current culture
-                $r = Invoke-CommandLineSafe -FilePath 'certutil.exe' -Arguments @('-view','-restrict',('"Request.Disposition=20,Request.SubmittedWhen>={0}"' -f $since),'-out','"Request.SubmittedWhen,CertificateTemplate"','csv') -TimeoutSeconds 120
+                $r = Invoke-CommandLineSafe -FilePath 'certutil.exe' -Arguments @('-view','-restrict',('"Request.SubmittedWhen>={0}"' -f $since),'-out','"Request.SubmittedWhen,Request.Disposition,CertificateTemplate"','csv') -TimeoutSeconds 120
                 if ($r.TimedOut) { $row.Reason = 'certutil -view timed out (CA database too large for the module budget).' }
-                elseif (-not $r.Succeeded -and $r.StdOut -notmatch '^"') { $row.Reason = 'certutil -view failed (needs CA Auditor/Manager rights): ' + (($r.StdErr + ' ' + $r.StdOut).Trim() -replace '\s+',' ') }
                 else {
                     $sum = ConvertTo-CaIssuanceSummary -Lines @($r.StdOut -split "`r?`n")
-                    $row.Status='Queried'; $row.IssuedInLookback=$sum.IssuedInLookback; $row.Issued30d=$sum.Issued30d; $row.Issued90d=$sum.Issued90d; $row.LastIssued=$sum.LastIssued; $row.TopTemplates=$sum.TopTemplates
+                    # Issued rows prove use even if the read was cut short. Finding none proves nothing unless
+                    # certutil finished cleanly and every row could be read.
+                    if ($sum.IssuedInLookback -eq 0 -and -not $r.Succeeded) { $row.Reason = 'certutil -view failed (needs CA Auditor/Manager rights): ' + (($r.StdErr + ' ' + $r.StdOut).Trim() -replace '\s+',' ') }
+                    elseif ($sum.IssuedInLookback -eq 0 -and (-not $sum.HeaderSeen -or $sum.UnreadableRows)) { $row.Reason = "certutil output could not be read ($($sum.UnreadableRows) unreadable row(s))." }
+                    else {
+                        $row.Status='Queried'
+                        foreach ($f in 'IssuedInLookback','Issued30d','Issued90d','RevokedInLookback','UnissuedInLookback','LastIssued','TopTemplates') { $row[$f] = $sum.$f }
+                    }
                 }
             }
         } catch { $row.Reason = $_.Exception.Message }

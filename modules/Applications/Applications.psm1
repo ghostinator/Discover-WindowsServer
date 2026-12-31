@@ -136,7 +136,7 @@ function Get-FingerprintMatches {
                 PotentialProjectImpact=(@($fp.potentialProjectImpact) -join '; ')
                 SuggestedValidationQuestion=$fp.suggestedValidationQuestion
             })
-        } catch { }
+        } catch { Add-OutputFailure -Context $Context -Module 'Applications' -Message ("Application fingerprint '{0}' could not be evaluated." -f $fp.applicationName) -Exception $_ }
     }
     return ,@($results)
 }

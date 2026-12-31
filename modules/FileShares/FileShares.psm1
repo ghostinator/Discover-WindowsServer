@@ -149,28 +149,44 @@ function Invoke-DiscoveryCollection {
     }
 
     # ---- Shares ----
+    $why = ''
     try {
         if (Get-CommandAvailable -Name 'Get-SmbShare') {
-            foreach ($s in (Get-SmbShare -ErrorAction SilentlyContinue)) {
+            foreach ($s in (Get-SmbShare -ErrorAction SilentlyContinue -ErrorVariable shareErr)) {
                 $isUser = (-not ($s.Name.EndsWith('$'))) -and ([string]$s.ShareType -eq 'FileSystemDirectory')   # not print queues / IPC / devices
                 $row = & $newShare $s.Name $s.Path $s.Description ([string]$s.ShareType) $isUser ([string]$s.FolderEnumerationMode) $s.EncryptData
                 $shares.Add($row)
                 if ($isUser) {
                     try {
-                        $acc = @(Get-SmbShareAccess -Name $s.Name -ErrorAction SilentlyContinue)
+                        $acc = @(Get-SmbShareAccess -Name $s.Name -ErrorAction Stop)
                         foreach ($a in $acc) { $perms.Add([pscustomobject]@{ Share=$s.Name; Account=$a.AccountName; AccessRight=[string]$a.AccessRight; AccessType=[string]$a.AccessControlType }) }
                         $row.PermissionEntryCount = $acc.Count
                         $row.EveryoneShareAccess = [bool](@($acc | Where-Object { [string]$_.AccountName -match '(?i)^Everyone$|\\Everyone$' -and [string]$_.AccessControlType -eq 'Allow' }).Count -gt 0)
-                    } catch { }
+                    } catch {
+                        $row.EveryoneShareAccess = $null   # unknown, not "no"
+                        Add-Limitation -Context $Context -Module 'FileShares' -Message ("Permissions of share '{0}' could not be read." -f $s.Name) -Reason $_.Exception.Message | Out-Null
+                    }
                 }
             }
+            if ($shareErr) { $why = [string]$shareErr[0] }
         } else {
             foreach ($s in (Invoke-CimSafe -ClassName 'Win32_Share')) {
                 $isUser = (-not ($s.Name.EndsWith('$'))) -and (([uint32]$s.Type -band 0x7FFFFFFF) -eq 0)   # Win32_Share Type 0 = disk share
                 $shares.Add((& $newShare $s.Name $s.Path $s.Description ([string]$s.Type) $isUser '' $null))
             }
         }
-    } catch { Add-Limitation -Context $Context -Module 'FileShares' -Message 'Share enumeration failed.' -Reason $_.Exception.Message | Out-Null }
+    } catch { $why = $_.Exception.Message }
+    if ($shares.Count -eq 0) {
+        # A running Server service always lists at least IPC$. When it is stopped, the registry still holds the shares.
+        $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares'
+        $defined = if (Test-RegistryPathSafe $key) { (Get-Item -LiteralPath $key -ErrorAction Stop).ValueCount } else { 0 }
+        $svc = Get-Service -Name 'LanmanServer' -ErrorAction SilentlyContinue
+        if ($defined -or ($svc -and [string]$svc.Status -eq 'Running')) { throw "The file shares could not be listed ($defined defined in the registry). $why" }
+        Add-Limitation -Context $Context -Module 'FileShares' -Message 'The Server service is not running and no file share is defined.' | Out-Null
+    } elseif ($why) {
+        if (-not @($shares | Where-Object { $_.IsUserShare }).Count) { throw "The file shares could not be listed completely. $why" }
+        Add-Limitation -Context $Context -Module 'FileShares' -Message 'The file shares could not be listed completely; entries may be missing.' -Reason $why | Out-Null
+    }
 
     # ---- Root NTFS ACL shape (user shares) ----
     foreach ($s in ($shares | Where-Object { $_.IsUserShare -and $_.Path })) {

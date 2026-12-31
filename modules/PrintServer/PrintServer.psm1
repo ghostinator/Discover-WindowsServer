@@ -94,10 +94,17 @@ function Invoke-DiscoveryCollection {
             if ($p.Shared) { Add-DependencyEdge -Context $Context -SourceType 'Printer' -SourceName $p.Name -DependencyType 'UsesPort' -Target $p.PortName -Evidence 'Shared printer' -Confidence 'Confirmed' -SourceDataset 'Printers' -ProjectImpact 'Cutover Complexity' -ValidationQuestion 'Do users map to this printer by server name?' | Out-Null }
         }
     } catch { Add-Limitation -Context $Context -Module 'PrintServer' -Message 'Printer enumeration failed.' -Reason $_.Exception.Message | Out-Null }
-    if ($printers.Count -eq 0) { Add-Limitation -Context $Context -Module 'PrintServer' -Message 'No printers detected (print server role may be absent).' | Out-Null }
+    if ($printers.Count -eq 0) {
+        # An empty list is no proof: with the spooler stopped Windows lists no queue, but the registry still
+        # defines them. Fail then, so that no report says "no shared printers". Attribute bit 8 = shared.
+        $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers'
+        $shared = @(if (Test-RegistryPathSafe $key) { Get-ChildItem -LiteralPath $key -ErrorAction Stop | Where-Object { [int]$_.GetValue('Attributes', 0) -band 8 } })
+        if ($shared.Count) { throw "$($shared.Count) shared print queue(s) are defined on this server but could not be listed. Is the Print Spooler service stopped?" }
+        Add-Limitation -Context $Context -Module 'PrintServer' -Message 'No printer could be listed, and none is shared (print server role may be absent, or the Print Spooler is stopped).' | Out-Null
+    }
 
     # ---- Print activity from the PrintService operational log (event 307 = job printed) ----
-    $logStatus = 'Unavailable'
+    $logStatus = 'Unavailable'; $logCoverage = 0
     $days = [int]$Context.Parameters['EventLogDays']; if ($days -le 0) { $days = 14 }
     if ($printers.Count -gt 0) {
         try {
@@ -105,6 +112,9 @@ function Invoke-DiscoveryCollection {
             if (-not $log.IsEnabled) { $logStatus = 'Disabled' }
             else {
                 $logStatus = 'Enabled'
+                # How far back the log really reaches. An empty log reaches nowhere: it may have been switched on yesterday.
+                try { $logCoverage = [math]::Round([math]::Min($days, ((Get-Date) - (Get-WinEvent -LogName 'Microsoft-Windows-PrintService/Operational' -Oldest -MaxEvents 1 -ErrorAction Stop).TimeCreated).TotalDays), 1) }
+                catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
                 $events = @()
                 try { $events = @(Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-PrintService/Operational'; Id=307; StartTime=(Get-Date).AddDays(-$days) } -MaxEvents 20000 -ErrorAction Stop) }
                 catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
@@ -140,7 +150,7 @@ function Invoke-DiscoveryCollection {
         DirectIpQueueCount=@($printers | Where-Object { $_.IsDirectIp }).Count
         MultifunctionLikelyCount=@($printers | Where-Object { $_.IsMultifunctionLikely }).Count
         LegacyDriverCount=@($drivers | Where-Object { $_.IsLegacyDriver }).Count
-        PrintLogStatus=$logStatus; PrintLogWindowDays=$days
+        PrintLogStatus=$logStatus; PrintLogWindowDays=$days; PrintLogCoverageDays=$logCoverage
         QueuesWithActivity=$activity.Count
         PrintManagementAgents=($mgmt -join '; ')
         HostsRdsSessions=[bool]($Context.DataSets.Contains('RdsDiscovery') -and @($Context.DataSets['RdsDiscovery'].Rows).Count -gt 0)

@@ -13,6 +13,9 @@
 
     All writers are read-only with respect to the target system: they only write
     into the toolkit output folder.
+
+    A writer that cannot write its file throws. The caller decides what that means for the run
+    (in the engine: Core's Add-OutputFailure).
 #>
 
 $script:XmlNamespaces = @'
@@ -99,8 +102,9 @@ function Escape-CsvValue {
     param([AllowNull()]$Value, [string]$Delimiter = ',')
     $s = ConvertTo-DisplayString -Value $Value
     if ([string]::IsNullOrEmpty($s)) { return '' }
-    # Guard against spreadsheet formula injection.
-    if ($s.Length -gt 0 -and ('=','+','-','@') -contains $s[0]) { $s = "'" + $s }
+    # Guard against spreadsheet formula injection. Text only: a real number cannot be a formula,
+    # and the apostrophe would turn -5 into text for whoever reads the file.
+    if ((Get-ExcelXmlType -Value $Value) -ne 'Number' -and ('=','+','-','@') -contains $s[0]) { $s = "'" + $s }
     $needsQuote = ($s.Contains($Delimiter) -or $s.Contains('"') -or $s.Contains("`n") -or $s.Contains("`r"))
     if ($needsQuote) { $s = '"' + ($s -replace '"','""') + '"' }
     return $s
@@ -128,8 +132,7 @@ function Write-ObjectListToCsv {
         $sb.ToString() | Out-File -LiteralPath $Path -Encoding UTF8 -Force
         return $true
     } catch {
-        Write-Warning ("Write-ObjectListToCsv failed for '{0}': {1}" -f $Path, $_.Exception.Message)
-        return $false
+        throw ("Write-ObjectListToCsv failed for '{0}': {1}" -f $Path, $_.Exception.Message)
     }
 }
 
@@ -171,8 +174,7 @@ function Write-ObjectListToJson {
         $json | Out-File -LiteralPath $Path -Encoding UTF8 -Force
         return $true
     } catch {
-        Write-Warning ("Write-ObjectListToJson failed for '{0}': {1}" -f $Path, $_.Exception.Message)
-        return $false
+        throw ("Write-ObjectListToJson failed for '{0}': {1}" -f $Path, $_.Exception.Message)
     }
 }
 
@@ -321,8 +323,7 @@ function Write-ExcelXmlWorkbook {
         $sb.ToString() | Out-File -LiteralPath $Path -Encoding UTF8 -Force
         return $true
     } catch {
-        Write-Warning ("Write-ExcelXmlWorkbook failed: {0}" -f $_.Exception.Message)
-        return $false
+        throw ("Write-ExcelXmlWorkbook failed: {0}" -f $_.Exception.Message)
     }
 }
 
@@ -334,7 +335,7 @@ function Write-MarkdownFile {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Content)
     try { $Content | Out-File -LiteralPath $Path -Encoding UTF8 -Force; return $true }
-    catch { Write-Warning ("Write-MarkdownFile failed for '{0}': {1}" -f $Path, $_.Exception.Message); return $false }
+    catch { throw ("Write-MarkdownFile failed for '{0}': {1}" -f $Path, $_.Exception.Message) }
 }
 
 function ConvertTo-MarkdownTable {
@@ -402,7 +403,10 @@ function Get-CompressFolderLastError {
 #region Dataset export --------------------------------------------------------
 
 function Export-DiscoveryDatasets {
-    <# Writes every dataset to csv\ and json\, and returns the count written. #>
+    <#
+        Writes every dataset to csv\ and json\, and returns the count written. One file that cannot
+        be written does not stop the others; it throws at the end, naming each one that failed.
+    #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Context)
     $csvDir  = $Context.Paths['Csv']
@@ -411,13 +415,16 @@ function Export-DiscoveryDatasets {
     $depth = 12
     if ($Context.Config -and $Context.Config.Output -and $Context.Config.Output.json -and $Context.Config.Output.json.depth) { $depth = [int]$Context.Config.Output.json.depth }
     $count = 0
+    $failed = [System.Collections.Generic.List[string]]::new()
     foreach ($key in $Context.DataSets.Keys) {
         $ds = $Context.DataSets[$key]
         $safe = ConvertTo-SafeFileName -Name $ds.Name
-        try { Write-ObjectListToCsv  -Rows $ds.Rows -Path (Join-Path $csvDir  ("{0}.csv"  -f $safe)) -Delimiter $delim | Out-Null } catch { }
-        try { Write-ObjectListToJson -InputObject @($ds.Rows) -Path (Join-Path $jsonDir ("{0}.json" -f $safe)) -Depth $depth | Out-Null } catch { }
-        $count++
+        $failedBefore = $failed.Count
+        try { Write-ObjectListToCsv  -Rows $ds.Rows -Path (Join-Path $csvDir  ("{0}.csv"  -f $safe)) -Delimiter $delim | Out-Null } catch { $failed.Add($_.Exception.Message) }
+        try { Write-ObjectListToJson -InputObject @($ds.Rows) -Path (Join-Path $jsonDir ("{0}.json" -f $safe)) -Depth $depth | Out-Null } catch { $failed.Add($_.Exception.Message) }
+        if ($failed.Count -eq $failedBefore) { $count++ }
     }
+    if ($failed.Count) { throw ("{0} dataset file(s) could not be written: {1}" -f $failed.Count, ($failed -join ' | ')) }
     return $count
 }
 
@@ -1067,7 +1074,7 @@ function Write-HtmlReport {
     [void]$sb.AppendLine('</footer></body></html>')
 
     try { $sb.ToString() | Out-File -LiteralPath $Path -Encoding UTF8 -Force; return $true }
-    catch { Write-Warning ("Write-HtmlReport failed: {0}" -f $_.Exception.Message); return $false }
+    catch { throw ("Write-HtmlReport failed: {0}" -f $_.Exception.Message) }
 }
 
 function Get-DashboardReportCss {
@@ -1307,7 +1314,7 @@ document.querySelectorAll("[data-filtertarget]").forEach(function(input){
     [void]$sb.AppendLine('</script></body></html>')
 
     try { $sb.ToString() | Out-File -LiteralPath $Path -Encoding UTF8 -Force; return $true }
-    catch { Write-Warning ("Write-DashboardHtmlReport failed: {0}" -f $_.Exception.Message); return $false }
+    catch { throw ("Write-DashboardHtmlReport failed: {0}" -f $_.Exception.Message) }
 }
 
 function ConvertTo-HtmlTable {

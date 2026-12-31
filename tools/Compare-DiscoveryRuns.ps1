@@ -38,7 +38,8 @@
     a dataset's drift if that dataset's Visibility (read from the CURRENT run's own
     collection-metadata.json, the same per-run recorded value Get-FleetClientSafeDataset already
     reads) is ClientSafe or Both, and even then only as a generic count ("3 new, 1 removed") -
-    never the actual field-level Added/Removed/Changed detail, which is Internal-only.
+    never the actual field-level Added/Removed/Changed detail, which is Internal-only. It calls a
+    server by the current run's reference, not by name; the internal report shows both.
 
 .PARAMETER BaselineRunFolder
     Single-server mode: the OLDER Discover-WindowsServer_<ComputerName>_<timestamp> run folder.
@@ -76,6 +77,8 @@ $ErrorActionPreference = 'Stop'
 # Reuses Get-FleetRunFolder/Get-FleetRunMetadata (run-folder enumeration), ConvertTo-FleetHtmlTable/
 # ConvertTo-FleetMarkdownTable (table rendering) and Get-FleetBranding/Get-FleetLogoHtml (report
 # branding) rather than re-implementing any of them here - see this file's own header comment.
+# Loading it resets $OutputPath, a parameter both scripts have, so the caller's value is kept under another name.
+$driftOutputPath = $OutputPath
 . (Join-Path $PSScriptRoot 'Merge-FleetDiscoveryResults.ps1')
 
 #region Natural-key table -----------------------------------------------------
@@ -94,6 +97,20 @@ $script:DriftKeyMap = @{
     'ScheduledTasks'        = @('TaskName', 'TaskPath')
     'InstalledApplications' = @('DisplayName', 'DisplayVersion')
     'NtfsAclSummary'        = @('Share')
+}
+
+# The module that collects each of them. A failed, timed-out or excluded module leaves no dataset,
+# and that must not read as "everything removed" (or, the other way round, "everything new").
+$script:DriftModuleMap = @{
+    'SmbShares'             = 'FileShares'
+    'SharePermissions'      = 'FileShares'
+    'NtfsAclSummary'        = 'FileShares'
+    'Services'              = 'ServicesTasks'
+    'ScheduledTasks'        = 'ServicesTasks'
+    'InstalledApplications' = 'Applications'
+    'LocalUsers'            = 'SecurityPosture'
+    'LocalGroups'           = 'SecurityPosture'
+    'LocalGroupMembers'     = 'SecurityPosture'
 }
 
 # Fields that exist on a keyed row but churn on ordinary usage rather than representing real
@@ -199,7 +216,7 @@ function Get-DriftDatasetRows {
 }
 
 function Compare-DiscoveryRunPair {
-    <# Diffs every dataset the UNION of both runs' collection-metadata.json recorded, for one server. A dataset that existed in the baseline but vanished from the current run still gets compared (and shows up entirely under Removed), never silently skipped. #>
+    <# Diffs every dataset the UNION of both runs' collection-metadata.json recorded, for one server. A dataset that existed in the baseline but vanished from the current run still gets compared (and shows up entirely under Removed), never silently skipped - unless its module did not complete in that run: then it is listed as not compared. #>
     param([Parameter(Mandatory)][string]$BaselineRunFolder, [Parameter(Mandatory)][string]$CurrentRunFolder)
 
     $baselineMeta = Get-FleetRunMetadata -RunFolder $BaselineRunFolder
@@ -218,10 +235,25 @@ function Compare-DiscoveryRunPair {
     if ($baselineMeta -and $baselineMeta.Datasets) { foreach ($d in @($baselineMeta.Datasets)) { $visibilityByName[$d.Name] = $d.Visibility } }
     if ($currentMeta -and $currentMeta.Datasets)  { foreach ($d in @($currentMeta.Datasets))  { $visibilityByName[$d.Name] = $d.Visibility } }
 
+    # NotApplicable is an answer (the role is not there), so it does not count as unchecked.
+    $unchecked = { param($Meta, $Module) -not $Meta -or $Meta.ExcludedModules -contains $Module -or @($Meta.ModuleStatuses | Where-Object { $_.ModuleName -eq $Module -and $_.Outcome -and $_.Outcome -ne 'Completed' -and $_.Status -ne 'NotApplicable' }).Count -gt 0 }
+
+    $rowsListed = { param($Meta) [int]@($Meta.Datasets | Where-Object { $_.Name -eq $name } | ForEach-Object { $_.Rows })[0] }
+
     $datasetResults = [System.Collections.Generic.List[object]]::new()
     foreach ($name in $allDatasetNames) {
         $baselineRows = Get-DriftDatasetRows -RunFolder $BaselineRunFolder -DatasetName $name
         $currentRows  = Get-DriftDatasetRows -RunFolder $CurrentRunFolder -DatasetName $name
+        $module = $script:DriftModuleMap[$name]
+        $gap = if (-not $module) { '' }
+            elseif ($currentDatasetNames -notcontains $name -and (& $unchecked $currentMeta $module)) { "The $module check did not complete in the current run." }
+            elseif ($baselineDatasetNames -notcontains $name -and (& $unchecked $baselineMeta $module)) { "The $module check did not complete in the baseline run." }
+            elseif (@($currentRows).Count -eq 0 -and (& $rowsListed $currentMeta)) { 'Its data file is missing or unreadable in the current run.' }
+            elseif (@($baselineRows).Count -eq 0 -and (& $rowsListed $baselineMeta)) { 'Its data file is missing or unreadable in the baseline run.' }
+        if ($gap) {
+            $datasetResults.Add([pscustomobject]@{ DatasetName = $name; Supported = $false; NotCollected = $true; SkipReason = $gap; Added = @(); Removed = @(); Changed = @(); UnchangedCount = 0 })
+            continue
+        }
         $datasetResults.Add((Compare-DiscoveryDataset -DatasetName $name -BaselineRows $baselineRows -CurrentRows $currentRows))
     }
 
@@ -343,6 +375,8 @@ function Get-DriftReportModel {
             CurrentTimestamp  = $s.CurrentTimestamp
             DatasetResults    = $s.DatasetResults
             ClientSafeSummary = $clientSafe
+            # Something a client would see here could not be compared, so silence is not "no change".
+            ClientGap         = @($s.DatasetResults | Where-Object { $_.NotCollected -and $s.DatasetVisibility[$_.DatasetName] -in @('ClientSafe', 'Both') }).Count -gt 0
             TotalAdded = $added; TotalRemoved = $removed; TotalChanged = $changed
         })
         $totalAdded += $added; $totalRemoved += $removed; $totalChanged += $changed
@@ -427,7 +461,7 @@ function Write-DriftHtmlReport {
         }
         $skipped = @($s.DatasetResults | Where-Object { -not $_.Supported })
         if ($skipped.Count -gt 0) {
-            [void]$html.AppendLine('<p class="skip">Not compared (no known key or explicitly excluded): ')
+            [void]$html.AppendLine('<p class="skip">Not compared: ')
             foreach ($sk in $skipped) { [void]$html.AppendLine(("{0} ({1}) " -f (& $esc $sk.DatasetName), (& $esc $sk.SkipReason))) }
             [void]$html.AppendLine('</p>')
         }
@@ -472,9 +506,13 @@ function Write-DriftMarkdownReport {
                 [void]$sb.AppendLine('')
             }
         }
+        foreach ($dr in @($s.DatasetResults | Where-Object { $_.NotCollected })) { [void]$sb.AppendLine(('- {0} was not compared. {1}' -f $dr.DatasetName, $dr.SkipReason)) }
+        [void]$sb.AppendLine('')
     }
     Set-Content -LiteralPath $Path -Value $sb.ToString() -Encoding UTF8
 }
+
+$script:DriftClientGapText = 'Not everything could be compared, because the results of one of the two reviews are incomplete. Ask us what is missing before you rely on this list.'
 
 function Write-DriftClientHtmlReport {
     <# Client-safe: generic counts only, only for ClientSafe/Both datasets - see Get-ClientSafeDriftSummary. #>
@@ -493,13 +531,14 @@ function Write-DriftClientHtmlReport {
     foreach ($s in $Model.Servers) {
         if (@($s.ClientSafeSummary).Count -eq 0) { continue }
         $anyRows = $true
-        [void]$html.AppendLine(('<h2>{0}</h2><table><tr><th>Area</th><th>What changed</th></tr>' -f (& $esc $s.ComputerName)))
+        [void]$html.AppendLine(('<h2>{0}</h2><table><tr><th>Area</th><th>What changed</th></tr>' -f (& $esc (Get-FleetClientReference $s.CurrentRunId))))
         foreach ($row in $s.ClientSafeSummary) {
             [void]$html.AppendLine(('<tr><td>{0}</td><td>{1}</td></tr>' -f (& $esc $row.DatasetName), (& $esc $row.Label)))
         }
         [void]$html.AppendLine('</table>')
     }
     if (-not $anyRows) { [void]$html.AppendLine('<p>No client-visible changes were detected between these two reviews.</p>') }
+    if (@($Model.Servers | Where-Object { $_.ClientGap }).Count) { [void]$html.AppendLine("<p>$script:DriftClientGapText</p>") }
 
     [void]$html.AppendLine('</main></body></html>')
     Set-Content -LiteralPath $Path -Value $html.ToString() -Encoding UTF8
@@ -517,12 +556,13 @@ function Write-DriftClientMarkdownReport {
     foreach ($s in $Model.Servers) {
         if (@($s.ClientSafeSummary).Count -eq 0) { continue }
         $anyRows = $true
-        [void]$sb.AppendLine(('## {0}' -f $s.ComputerName))
+        [void]$sb.AppendLine(('## {0}' -f (Get-FleetClientReference $s.CurrentRunId)))
         [void]$sb.AppendLine('')
         foreach ($row in $s.ClientSafeSummary) { [void]$sb.AppendLine(('- **{0}:** {1}' -f $row.DatasetName, $row.Label)) }
         [void]$sb.AppendLine('')
     }
     if (-not $anyRows) { [void]$sb.AppendLine('_No client-visible changes were detected between these two reviews._') }
+    if (@($Model.Servers | Where-Object { $_.ClientGap }).Count) { [void]$sb.AppendLine(''); [void]$sb.AppendLine($script:DriftClientGapText) }
     Set-Content -LiteralPath $Path -Value $sb.ToString() -Encoding UTF8
 }
 
@@ -572,9 +612,9 @@ function New-DriftReport {
 # calling New-DriftReport in-process), same convention as every other file in tools\.
 if ($MyInvocation.InvocationName -ne '.') {
     if ($BaselineRunFolder -and $CurrentRunFolder) {
-        $report = New-DriftReport -BaselineRunFolder $BaselineRunFolder -CurrentRunFolder $CurrentRunFolder -OutputPath $OutputPath
+        $report = New-DriftReport -BaselineRunFolder $BaselineRunFolder -CurrentRunFolder $CurrentRunFolder -OutputPath $driftOutputPath
     } elseif ($BaselineEngagementFolder -and $CurrentEngagementFolder) {
-        $report = New-DriftReport -BaselineEngagementFolder $BaselineEngagementFolder -CurrentEngagementFolder $CurrentEngagementFolder -OutputPath $OutputPath
+        $report = New-DriftReport -BaselineEngagementFolder $BaselineEngagementFolder -CurrentEngagementFolder $CurrentEngagementFolder -OutputPath $driftOutputPath
     } else {
         throw 'Provide either -BaselineRunFolder/-CurrentRunFolder or -BaselineEngagementFolder/-CurrentEngagementFolder.'
     }

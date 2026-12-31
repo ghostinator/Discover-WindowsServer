@@ -27,7 +27,8 @@ BeforeAll {
             [string]$RunId = "run-$ComputerName",
             [string]$Mode = 'Fast',
             [hashtable]$Datasets = @{},
-            [hashtable]$DatasetVisibility = @{}
+            [hashtable]$DatasetVisibility = @{},
+            [hashtable]$ExtraMeta = @{}
         )
         $runDir = Join-Path $EngagementFolder ("Discover-WindowsServer_{0}_20260925_010101" -f $ComputerName)
         New-Item -ItemType Directory -Path (Join-Path $runDir 'evidence\data\json') -Force | Out-Null
@@ -38,7 +39,7 @@ BeforeAll {
                 @{ Name = $name; Rows = @($Datasets[$name]).Count; Visibility = $vis }
             })
         }
-        $meta = @{ RunId = $RunId; ComputerName = $ComputerName; Mode = $Mode; Datasets = $datasetMeta }
+        $meta = @{ RunId = $RunId; ComputerName = $ComputerName; Mode = $Mode; Datasets = $datasetMeta } + $ExtraMeta
         (ConvertTo-Json $meta -Depth 5) | Out-File (Join-Path $runDir 'evidence\collection-metadata.json') -Encoding utf8
         foreach ($name in $Datasets.Keys) {
             (ConvertTo-Json @($Datasets[$name]) -Depth 5) | Out-File (Join-Path $runDir ("evidence\data\json\{0}.json" -f $name)) -Encoding utf8
@@ -261,6 +262,172 @@ Describe 'New-FleetRollupReport' {
     }
 }
 
+Describe 'An engagement folder that was moved, copied or is missing a result' {
+    BeforeAll {
+        # The recorded path points at this first location.
+        function New-Engagement([string]$Name, [string]$Status = 'Succeeded', [string]$ErrorMessage = '') {
+            $eng = Join-Path $TestDrive $Name
+            New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-A' -RunId 'aaaa1111-x' -Datasets @{ ScopingRisks = @(@{ FindingId = 'F1'; Severity = 'High'; Category = 'OS'; Title = 'X'; Evidence = 'Y' }) } -DatasetVisibility @{ ScopingRisks = 'Internal' } | Out-Null
+            @([pscustomobject]@{ ComputerName = 'SRV-A'; Status = $Status; LocalResultPath = (Join-Path $eng 'Discover-WindowsServer_SRV-A_20260925_010101'); ErrorMessage = $ErrorMessage }) | ConvertTo-Json | Out-File (Join-Path $eng 'fleet-run-results.json')
+            return $eng
+        }
+    }
+    It 'finds the results after the folder was moved' {
+        $old = New-Engagement 'moved-from'; $new = Join-Path $TestDrive 'moved-to'
+        Move-Item -LiteralPath $old -Destination $new
+        $m = Get-FleetRollupModel -EngagementFolder $new
+        $m.ServerSummaries[0].Status | Should -Be 'Succeeded'; $m.ServerSummaries[0].FindingCount | Should -Be 1
+        @((Get-FleetClientModel -EngagementFolder $new).ReviewedServers) | Should -Be 'aaaa1111'
+    }
+    It 'reports a missing result folder instead of "Succeeded" with no findings, even if the original still exists' {
+        $old = New-Engagement 'copied-from'; $new = Join-Path $TestDrive 'copied-to'
+        New-Item -ItemType Directory -Path $new | Out-Null
+        Copy-Item -LiteralPath (Join-Path $old 'fleet-run-results.json') -Destination $new
+        $m = Get-FleetRollupModel -EngagementFolder $new
+        $m.ServerSummaries[0].Status | Should -Be 'Results missing'; $m.ServerSummaries[0].FindingCount | Should -BeNullOrEmpty
+        $m.ServerSummaries[0].ErrorMessage | Should -Match 'not in this engagement folder'
+        $m.SucceededServerCount | Should -Be 0
+        # Not reviewed, so the client summary must not claim that no backup was seen on it either.
+        $c = Get-FleetClientModel -EngagementFolder $new
+        @($c.ReviewedServers).Count | Should -Be 0
+        ($c | ConvertTo-Json -Depth 5) | Should -Not -Match 'SRV-A'
+    }
+    It 'keeps the results of a Partial run, with its reason' {
+        $eng = New-Engagement 'partial' 'Partial' 'WinRM revert failed - it may still be enabled on this target: x'
+        $m = Get-FleetRollupModel -EngagementFolder $eng
+        $m.ServerSummaries[0].Status | Should -Be 'Partial'; $m.ServerSummaries[0].FindingCount | Should -Be 1
+        $m.ServerSummaries[0].ErrorMessage | Should -Match 'revert failed'
+        @((Get-FleetClientModel -EngagementFolder $eng).ReviewedServers) | Should -Be 'aaaa1111'
+    }
+}
+
+Describe 'A run folder that is not a complete result' {
+    It 'is Partial without a finding count when its metadata is missing, and the client summary does not call it reviewed' {
+        $eng = Join-Path $TestDrive 'no-metadata'
+        New-Item -ItemType Directory -Path (Join-Path $eng 'Discover-WindowsServer_SRV-A_20260925_010101') -Force | Out-Null
+        $s = (Get-FleetRollupModel -EngagementFolder $eng).ServerSummaries[0]
+        $s.Status | Should -Be 'Partial'; $s.FindingCount | Should -BeNullOrEmpty; $s.ErrorMessage | Should -Match 'incomplete'
+        $c = Get-FleetClientModel -EngagementFolder $eng
+        $c.ServerCount | Should -Be 1; @($c.ReviewedServers).Count | Should -Be 0
+    }
+    It 'is Partial when the engine recorded missing output, and says why only once' {
+        $eng = Join-Path $TestDrive 'lost-output'; $why = 'Part of the output could not be produced: RiskEngine failed.'
+        $run = New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-A'
+        New-Item -ItemType Directory -Path (Join-Path $run 'evidence\status') | Out-Null
+        '{"Phase":"Complete","OutputFailures":["RiskEngine failed."]}' | Out-File (Join-Path $run 'evidence\status\status.json')
+        $s = (Get-FleetRollupModel -EngagementFolder $eng).ServerSummaries[0]
+        $s.Status | Should -Be 'Partial'; $s.ErrorMessage | Should -Be $why
+        # Through the launcher, whose own message already has that text.
+        @([pscustomobject]@{ ComputerName = 'SRV-A'; Status = 'Partial'; LocalResultPath = $run; ErrorMessage = "$why | Not removed from the target: X" }) | ConvertTo-Json | Out-File (Join-Path $eng 'fleet-run-results.json')
+        (Get-FleetRollupModel -EngagementFolder $eng).ServerSummaries[0].ErrorMessage | Should -Be "$why | Not removed from the target: X"
+    }
+    It 'is <Status> when the engine''s last phase was <Phase>' -ForEach @(
+        @{ Phase = 'Output';    Status = 'Partial';   Says = 'stopped before it finished' }
+        @{ Phase = 'Archiving'; Status = 'Succeeded'; Says = '^$' }   # a run unpacked from its own ZIP
+    ) {
+        $eng = Join-Path $TestDrive "phase-$Phase"
+        $run = New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-A'
+        New-Item -ItemType Directory -Path (Join-Path $run 'evidence\status') | Out-Null
+        "{`"Phase`":`"$Phase`",`"OutputFailures`":[]}" | Out-File (Join-Path $run 'evidence\status\status.json')
+        $s = (Get-FleetRollupModel -EngagementFolder $eng).ServerSummaries[0]
+        $s.Status | Should -Be $Status; $s.ErrorMessage | Should -Match $Says
+    }
+    It 'is Partial when a data file it lists is not there' {
+        $eng = Join-Path $TestDrive 'lost-file'
+        $run = New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-A' -Datasets @{ ScopingRisks = @(@{ Title = 'X' }); SmbShares = @(@{ Name = 'Data' }) } -DatasetVisibility @{ SmbShares = 'Both' }
+        Remove-Item -LiteralPath (Join-Path $run 'evidence\data\json\ScopingRisks.json')
+        $s = (Get-FleetRollupModel -EngagementFolder $eng).ServerSummaries[0]
+        $s.Status | Should -Be 'Partial'; $s.ErrorMessage | Should -Be '1 data file(s) of this run are missing from the folder.'
+        (Get-FleetClientModel -EngagementFolder $eng).IncompleteCount | Should -Be 1
+    }
+}
+
+Describe 'A client summary never sounds cleaner than what was checked' {
+    BeforeAll {
+        function New-Fleet([string]$Name, [hashtable[]]$Servers) {
+            $eng = Join-Path $TestDrive $Name
+            $rows = foreach ($s in $Servers) {
+                $data = @{ BackupDiscovery = @() }
+                if ($s.NoBackupCheck) { $data.Clear() }
+                $path = $null
+                if ($s.Status -ne 'Unreachable') { $path = New-FakeRunFolder -EngagementFolder $eng -ComputerName $s.Name -RunId "$($s.Name)-1" -Datasets $data -DatasetVisibility @{ BackupDiscovery = 'Both' } -ExtraMeta $s.Meta }
+                [pscustomobject]@{ ComputerName = $s.Name; Status = $s.Status; LocalResultPath = $path; ErrorMessage = '' }
+            }
+            ConvertTo-Json @($rows) | Out-File (Join-Path $eng 'fleet-run-results.json')
+            New-FleetRollupReport -EngagementFolder $eng
+        }
+        $script:Done = @{ ExcludedModules = @('ConfigDependencyScan'); ModuleStatuses = @(@{ ModuleName = 'BackupDR'; Status = 'Ready'; Outcome = 'Completed' }, @{ ModuleName = 'DHCP'; Status = 'NotApplicable'; Outcome = 'Skipped' }) }
+    }
+    It 'says how many servers were reviewed, which were not checked for backup, and that it is incomplete' {
+        $r = New-Fleet 'gaps' @(
+            @{ Name = 'one';   Status = 'Succeeded'; Meta = $Done }
+            @{ Name = 'two';   Status = 'Succeeded'; NoBackupCheck = $true; Meta = @{ ModuleStatuses = @(@{ ModuleName = 'BackupDR'; Status = 'Ready'; Outcome = 'TimedOut' }) } }
+            @{ Name = 'three'; Status = 'Succeeded'; NoBackupCheck = $true; Meta = @{ ExcludedModules = @('BackupDR', 'ConfigDependencyScan') } }
+            @{ Name = 'four';  Status = 'Unreachable' }
+        )
+        foreach ($f in $r.ClientHtmlPath, $r.ClientMarkdownPath) {
+            $text = Get-Content -LiteralPath $f -Raw
+            foreach ($said in '3 of 4 server\(s\) reviewed', 'This summary is incomplete\.', '3 of 4 server\(s\) were not reviewed completely', 'did not detect backup software on: one\.', '3 of 4 server\(s\) were not checked for backup software', 'Nothing to raise from the checks that completed') { $text | Should -Match $said -Because $f }
+            $text | Should -Not -Match 'Nothing significant|good outcome' -Because $f
+        }
+        Get-Content -LiteralPath $r.ClientHtmlPath -Raw | Should -Match '1 of 1 checked'
+        # "Ask us which ones": the engineer's rollup has the answer.
+        foreach ($f in $r.HtmlPath, $r.DashboardPath) { ([regex]::Matches((Get-Content -LiteralPath $f -Raw), 'Checks that did not run or complete: BackupDR<')).Count | Should -Be 2 -Because $f }
+    }
+    It 'says nothing of the kind when every server was reviewed completely' {
+        $r = New-Fleet 'no-gaps' @(@{ Name = 'one'; Status = 'Succeeded'; Meta = $Done }, @{ Name = 'two'; Status = 'Succeeded'; Meta = $Done })
+        foreach ($f in $r.ClientHtmlPath, $r.ClientMarkdownPath) {
+            $text = Get-Content -LiteralPath $f -Raw
+            $text | Should -Match '2 of 2 server\(s\) reviewed'; $text | Should -Match 'Nothing significant enough to raise'
+            $text | Should -Not -Match 'incomplete|not checked|not reviewed|checks that completed' -Because $f
+        }
+        foreach ($f in $r.HtmlPath, $r.DashboardPath) { Get-Content -LiteralPath $f -Raw | Should -Not -Match 'did not run or complete' }
+    }
+}
+
+Describe 'A client file never names a server' {
+    It 'shows run references instead, and removes names and addresses typed into share and printer names' {
+        $eng = Join-Path $TestDrive 'client-names'
+        New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-FILE01' -RunId 'aaaa1111-x' -Datasets @{
+            SmbShares       = @(@{ Name = '\\SRV-FILE01\Data'; IsUserShare = $true; Description = 'ask jsmith' }, @{ Name = 'Copy of srv-print02.corp.local'; IsUserShare = $true }, @{ Name = 'Payroll'; IsUserShare = $true })
+            BackupDiscovery = @()
+            ReadinessScore  = @(@{ ComputerName = 'SRV-FILE01'; Grade = 'B'; Label = 'Fair'; Score = 71 })
+            ScopingRisks    = @(@{ Severity = 'High'; Category = 'C'; Title = 'Generic title'; WhyItMattersForScoping = 'w'; Evidence = 'SRV-FILE01'; Subject = '10.20.30.40' })
+        } -DatasetVisibility @{ SmbShares = 'Both'; BackupDiscovery = 'Both'; ReadinessScore = 'Both'; ScopingRisks = 'Internal' } | Out-Null
+        New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-PRINT02' -RunId 'bbbb2222-x' -Datasets @{
+            Printers     = @(@{ Name = 'Labels 10.20.30.40 was on SRV-GONE'; Shared = $true })
+            VendorAgents = @(@{ ComputerName = 'SRV-PRINT02'; AgentName = 'Some agent'; Category = 'RMM' })
+        } -DatasetVisibility @{ Printers = 'Both'; VendorAgents = 'Both' } | Out-Null
+        @(
+            [pscustomobject]@{ ComputerName = 'SRV-FILE01.corp.local'; Status = 'Succeeded'; LocalResultPath = (Join-Path $eng 'Discover-WindowsServer_SRV-FILE01_20260925_010101'); ErrorMessage = '' }
+            [pscustomobject]@{ ComputerName = 'SRV-PRINT02'; Status = 'Succeeded'; LocalResultPath = (Join-Path $eng 'Discover-WindowsServer_SRV-PRINT02_20260925_010101'); ErrorMessage = '' }
+            [pscustomobject]@{ ComputerName = 'SRV-GONE'; Status = 'Unreachable'; LocalResultPath = $null; ErrorMessage = 'x' }
+        ) | ConvertTo-Json | Out-File (Join-Path $eng 'fleet-run-results.json')
+
+        $report = New-FleetRollupReport -EngagementFolder $eng
+        foreach ($f in $report.ClientHtmlPath, $report.ClientMarkdownPath) {
+            $text = Get-Content -LiteralPath $f -Raw
+            $text | Should -Not -Match '(?i)SRV-|corp\.local|10\.20\.30\.40|jsmith'
+            foreach ($kept in 'aaaa1111', 'bbbb2222', 'Payroll', 'Labels', 'Some agent', 'Generic title') { $text | Should -Match $kept }
+        }
+        # The engineer's own rollup holds the key.
+        foreach ($f in $report.HtmlPath, $report.DashboardPath) { Get-Content -LiteralPath $f -Raw | Should -Match 'SRV-FILE01</td><td>aaaa1111</td>' }
+    }
+}
+
+Describe 'The client summary''s backup statement' {
+    It 'names only a server where the check ran and found nothing, also when targets are full DNS names' {
+        $eng = Join-Path $TestDrive 'backup-claims'
+        New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-NONE' -RunId 'none-1' -Datasets @{ BackupDiscovery = @() } -DatasetVisibility @{ BackupDiscovery = 'Both' } | Out-Null
+        New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-HAS' -RunId 'has-2' -Datasets @{ BackupDiscovery = @(@{ Product = 'Veeam' }) } -DatasetVisibility @{ BackupDiscovery = 'Both' } | Out-Null
+        New-FakeRunFolder -EngagementFolder $eng -ComputerName 'SRV-UNCHECKED' -RunId 'unchecked-3' | Out-Null
+        @(foreach ($n in 'SRV-NONE', 'SRV-HAS', 'SRV-UNCHECKED') { [pscustomobject]@{ ComputerName = "$n.corp.local"; Status = 'Succeeded'; LocalResultPath = (Join-Path $eng "Discover-WindowsServer_$($n)_20260925_010101"); ErrorMessage = '' } }) | ConvertTo-Json | Out-File (Join-Path $eng 'fleet-run-results.json')
+        $m = Get-FleetClientModel -EngagementFolder $eng
+        @($m.ReviewedServers) | Should -Be @('none', 'has', 'unchecked')
+        @($m.NotBackedUpServers) | Should -Be @('none')
+    }
+}
+
 Describe 'Get-FleetRollupModel' {
     # Single source of truth for both fleet report formats - the one place their shared
     # aggregation logic can actually be tested.
@@ -306,7 +473,7 @@ Describe 'Get-FleetClientSafeDataset and Get-FleetClientModel' {
 
     BeforeAll {
         $script:CsEng = Join-Path $TestDrive 'eng-clientsafe'
-        New-FakeRunFolder -EngagementFolder $CsEng -ComputerName 'SRV-A' -Datasets @{
+        New-FakeRunFolder -EngagementFolder $CsEng -ComputerName 'SRV-A' -RunId 'aaaa1111-x' -Datasets @{
             ApplicationFingerprints = @(@{ ApplicationName = 'Sage 300'; Vendor = 'Sage'; Confidence = 'Confirmed'; ComputerName = 'SRV-A' })
             SecurityPosture         = @(@{ Check = 'SMB signing'; Result = 'No' })
             SmbShares               = @(
@@ -318,7 +485,7 @@ Describe 'Get-FleetClientSafeDataset and Get-FleetClientModel' {
                 @{ FindingId = 'F2'; Severity = 'Low'; Category = 'OS'; Title = 'Minor thing'; WhyItMattersForScoping = 'Not urgent.'; Evidence = 'some internal path' }
             )
         } -DatasetVisibility @{ ApplicationFingerprints = 'ClientSafe'; SecurityPosture = 'Internal'; SmbShares = 'ClientSafe'; ScopingRisks = 'Internal' }
-        New-FakeRunFolder -EngagementFolder $CsEng -ComputerName 'SRV-B' -Datasets @{
+        New-FakeRunFolder -EngagementFolder $CsEng -ComputerName 'SRV-B' -RunId 'bbbb2222-x' -Datasets @{
             SmbShares    = @(@{ Name = 'Backups'; ComputerName = 'SRV-B'; Description = 'Backups share'; IsUserShare = $true })
             ScopingRisks = @(@{ FindingId = 'F3'; Severity = 'Critical'; Category = 'Security'; Title = 'SMBv1 enabled'; WhyItMattersForScoping = 'Legacy protocol.'; Evidence = 'EnableSMB1=True on SRV-B' })
         } -DatasetVisibility @{ SmbShares = 'ClientSafe'; ScopingRisks = 'Internal' }
@@ -342,9 +509,9 @@ Describe 'Get-FleetClientSafeDataset and Get-FleetClientModel' {
         # wraps the call in @(...) or pipes it straight into Where-Object/ForEach-Object.
         $model = Get-FleetClientModel -EngagementFolder $CsEng
         @($model.Shares).Count | Should -Be 3
-        @($model.Shares | Where-Object { $_.Server -eq 'SRV-A' }).Count | Should -Be 2
-        @($model.Shares | Where-Object { $_.Server -eq 'SRV-B' }).Count | Should -Be 1
-        ($model.Shares | Where-Object { $_.'Shared folder' -eq 'Finance' }).Server | Should -Be 'SRV-A'
+        @($model.Shares | Where-Object { $_.Server -eq 'aaaa1111' }).Count | Should -Be 2
+        @($model.Shares | Where-Object { $_.Server -eq 'bbbb2222' }).Count | Should -Be 1
+        ($model.Shares | Where-Object { $_.'Shared folder' -eq 'Finance' }).Server | Should -Be 'aaaa1111'
     }
 
     It 'headlines carry only Title/Category/WhyItMatters/AffectedServers - never Evidence' {
@@ -359,8 +526,7 @@ Describe 'Get-FleetClientSafeDataset and Get-FleetClientModel' {
     It 'groups the same finding title across servers into one headline listing both' {
         $headlines = Get-FleetClientHeadlines -EngagementFolder $CsEng
         $smb1 = $headlines | Where-Object { $_.WhatWeFound -eq 'SMBv1 enabled' }
-        $smb1.AffectedServers | Should -Match 'SRV-A'
-        $smb1.AffectedServers | Should -Match 'SRV-B'
+        $smb1.AffectedServers | Should -Be 'aaaa1111, bbbb2222'
     }
 
     It 'Get-FleetClientModel never exposes an internal error message for a failed server' {

@@ -128,7 +128,7 @@ function Get-DemoServerPersona {
             )
             $datasets['ListeningPorts']    = @([pscustomobject]@{ LocalPort = 1433; Process = 'sqlservr'; ServiceName = 'MSSQL$PROD' })
             $datasets['SecurityPosture']   = @([pscustomobject]@{ Smb1Enabled = $false; RdpEnabledNoNla = $false; AnyAvOrEdrDetected = $true; LocalAdminCount = 4 })
-            $datasets['Certificates']      = @([pscustomobject]@{ Subject = 'CN=demo-sql01.corp.local'; NotAfter = '2026-11-15'; Thumbprint = 'AB12CD34'; ExpiringSoon = $true; HasPrivateKey = $true })
+            $datasets['Certificates']      = @([pscustomobject]@{ Subject = 'CN=demo-sql01.corp.local'; NotAfter = (Get-Date).AddDays(45).ToString('yyyy-MM-dd'); Thumbprint = 'AB12CD34'; Expired = $false; ExpiringSoon = $true; HasPrivateKey = $true })
             $datasets['Volumes']           = @([pscustomobject]@{ DriveLetter = 'D'; PercentFree = 18; FreeGB = 180; SizeGB = 1000 })
             $datasets['Licensing']         = @([pscustomobject]@{ Indicator = 'SQL Server Standard - core-based licensing'; Evidence = 'registry' })
             # Migration-scoping examples (1.1.0): an application engine on this server and its footprint.
@@ -183,7 +183,7 @@ function Get-DemoServerPersona {
                 [pscustomobject]@{ DisplayName = 'Legacy ERP 3.2'; Publisher = 'Contoso Software'; InstallLocation = 'C:\LegacyApp'; SystemComponent = $false }
             )
             $datasets['Volumes']           = @([pscustomobject]@{ DriveLetter = 'C'; PercentFree = 3; FreeGB = 6; SizeGB = 200 })
-            $datasets['Certificates']      = @([pscustomobject]@{ Subject = 'CN=legacy01.corp.local'; NotAfter = '2026-10-01'; Thumbprint = 'DEAD00BEEF'; ExpiringSoon = $true; HasPrivateKey = $true })
+            $datasets['Certificates']      = @([pscustomobject]@{ Subject = 'CN=legacy01.corp.local'; NotAfter = '2025-10-01'; Thumbprint = 'DEAD00BEEF'; Expired = $true; ExpiringSoon = $false; HasPrivateKey = $true })
             $datasets['ListeningPorts']    = @([pscustomobject]@{ LocalPort = 8080; Process = 'legacyapp'; ServiceName = 'LegacyAppSvc' })
             # An older application client and an SMTP relay nobody documented (1.1.0 examples).
             $datasets['AppStackEvidence']  = @([pscustomobject]@{ EvidenceId = 'EV-0001'; Stack = 'Sage 300 Construction and Real Estate'; Component = 'Sage 300 CRE client'; Role = 'Client'; Version = '23.1.0'; Confidence = 'Confirmed'; SourceDataset = 'InstalledApplications'; Item = 'Sage 300 Construction and Real Estate'; Bitness = '' })
@@ -270,13 +270,15 @@ function New-DemoServerRun {
     foreach ($name in $persona.Datasets.Keys) {
         Add-DataSet -Context $ctx -Name $name -Rows $persona.Datasets[$name] -Visibility 'Internal' -SourceModule 'Demo' | Out-Null
     }
+    # Every demo server was checked for backup software, whether or not it has any.
+    if (-not $ctx.DataSets.Contains('BackupDiscovery')) { Add-DataSet -Context $ctx -Name 'BackupDiscovery' -Rows @() -Visibility 'Internal' -SourceModule 'Demo' | Out-Null }
     foreach ($e in $persona.DependencyEdges) {
         Add-DependencyEdge -Context $ctx -SourceType $e.SourceType -SourceName $e.SourceName -DependencyType $e.DependencyType -Target $e.Target -SourceDataset $e.SourceDataset | Out-Null
     }
 
     # Real synthesis + output chain - see this function's own doc-comment.
     Invoke-SynthesisModule -Context $ctx -Name 'Applications' -ModulesRoot (Join-Path $root 'modules') -EntryCommand 'Invoke-DiscoveryFingerprintSynthesis'
-    foreach ($m in @('RiskEngine', 'DecommissionReadiness', 'ScopeLanguage', 'ClientInterviewPack')) {
+    foreach ($m in @($cfg.Default.synthesisModules | Where-Object { $_ -ne 'EvidenceManifest' })) {   # the engine's own list
         Invoke-SynthesisModule -Context $ctx -Name $m -ModulesRoot (Join-Path $root 'modules')
     }
     Build-ApplicationValidationMatrix -Context $ctx
@@ -286,7 +288,8 @@ function New-DemoServerRun {
     Invoke-SynthesisModule -Context $ctx -Name 'ReportBuilder' -ModulesRoot (Join-Path $root 'modules') -EntryCommand 'Invoke-DiscoveryReportBuild'
     Invoke-SynthesisModule -Context $ctx -Name 'EvidenceManifest' -ModulesRoot (Join-Path $root 'modules') -EntryCommand 'Invoke-DiscoveryEvidenceManifest'
     Update-StatusFile -Context $ctx -Phase 'Complete' -CompletedModules 6 -TotalModules 6
-    Compress-Folder -SourceFolder $out -DestinationZip (Join-Path $ctx.Paths['Archive'] 'run.zip') -ExcludeChildFolders @('archive') | Out-Null
+    if (-not (Compress-Folder -SourceFolder $out -DestinationZip (Join-Path $ctx.Paths['Archive'] 'run.zip') -ExcludeChildFolders @('archive'))) { Add-OutputFailure -Context $ctx -Message 'Archive creation failed.' -Exception (Get-CompressFolderLastError) }
+    if ($ctx.OutputFailures.Count) { throw "The demo run for $PersonaName is incomplete: $($ctx.OutputFailures -join ' ')" }
 
     return $out
 }

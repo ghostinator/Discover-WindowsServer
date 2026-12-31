@@ -19,9 +19,8 @@ function Get-DiscoveryModuleMetadata {
 }
 
 function Test-DhcpPresent {
-    if (Get-CommandAvailable -Name 'Get-DhcpServerv4Scope') { return $true }
-    if (Get-Service -Name 'DHCPServer' -ErrorAction SilentlyContinue) { return $true }
-    return $false
+    # The service, not the cmdlets: those also come with the remote admin tools, on servers that have no DHCP role.
+    return [bool](Get-Service -Name 'DHCPServer' -ErrorAction SilentlyContinue)
 }
 
 function Test-DiscoveryPrerequisites {
@@ -36,10 +35,12 @@ function Invoke-DiscoveryCollection {
     $PSDefaultParameterValues = @{ 'Get-Dhcp*:ComputerName' = 'localhost' }
     $scopes=[System.Collections.Generic.List[object]]::new(); $res=[System.Collections.Generic.List[object]]::new()
     $opts=[System.Collections.Generic.List[object]]::new(); $fo=[System.Collections.Generic.List[object]]::new(); $srv=[System.Collections.Generic.List[object]]::new()
-    if (-not (Get-CommandAvailable -Name 'Get-DhcpServerv4Scope')) { Add-Limitation -Context $Context -Module 'DHCP' -Message 'DhcpServer module not available; DHCP present but not enumerable.' | Out-Null; return ,@{ DhcpScopes=@(); DhcpReservations=@(); DhcpOptions=@(); DhcpFailover=@(); DhcpServerSummary=@(); DhcpLeaseActivity=@() } }
+    if (-not (Get-CommandAvailable -Name 'Get-DhcpServerv4Scope')) { Add-Limitation -Context $Context -Module 'DHCP' -Message 'DhcpServer module not available; DHCP present but not enumerable.' | Out-Null }
     $svc = Get-Service -Name 'DHCPServer' -ErrorAction SilentlyContinue
+    $scopesRead = $false   # stays false when the scopes cannot be read, so the summary says "unknown" and not "none"
     try {
-        foreach ($s in (Get-DhcpServerv4Scope -ErrorAction SilentlyContinue)) {
+        $all = @(Get-DhcpServerv4Scope -ErrorAction Stop); $scopesRead = $true
+        foreach ($s in $all) {
             # Lease COUNTS only: individual leases carry client host names and MAC addresses.
             $st = $null; try { $st = Get-DhcpServerv4ScopeStatistics -ScopeId $s.ScopeId -ErrorAction Stop } catch { }
             $scopes.Add([pscustomobject]@{ ScopeId=[string]$s.ScopeId; Name=$s.Name; StartRange=[string]$s.StartRange; EndRange=[string]$s.EndRange; SubnetMask=[string]$s.SubnetMask; State=[string]$s.State; LeaseDuration=[string]$s.LeaseDuration
@@ -52,9 +53,9 @@ function Invoke-DiscoveryCollection {
     try { foreach ($f in (Get-DhcpServerv4Failover -ErrorAction Stop)) { $fo.Add([pscustomobject]@{ Name=$f.Name; PartnerServer=$f.PartnerServer; Mode=[string]$f.Mode; State=[string]$f.State; ScopeIds=((@($f.ScopeId) | ForEach-Object { [string]$_ }) -join ', ') }) } } catch { }
     $authorized = $null
     try { $authorized = [bool](@(Get-DhcpServerInDC -ErrorAction Stop | Where-Object { [string]$_.DnsName -match ('(?i)^' + [regex]::Escape($env:COMPUTERNAME) + '(\.|$)') }).Count -gt 0) } catch { }
-    $srv.Add([pscustomobject]@{ ServiceState=$(if ($svc) { [string]$svc.Status } else { '' }); ScopeCount=$scopes.Count; ActiveScopeCount=@($scopes | Where-Object { $_.State -eq 'Active' }).Count
-        ReservationCount=$res.Count; FailoverRelationships=$fo.Count; HasFailover=[bool]($fo.Count -gt 0); AuthorizedInAd=$authorized
-        HostsActiveDhcp=[bool](@($scopes | Where-Object { $_.State -eq 'Active' }).Count -gt 0) })
+    $srv.Add([pscustomobject]@{ ServiceState=$(if ($svc) { [string]$svc.Status } else { '' }); ScopeCount=$(if ($scopesRead) { $scopes.Count } else { $null }); ActiveScopeCount=$(if ($scopesRead) { @($scopes | Where-Object { $_.State -eq 'Active' }).Count } else { $null })
+        ReservationCount=$(if ($scopesRead) { $res.Count } else { $null }); FailoverRelationships=$fo.Count; HasFailover=[bool]($fo.Count -gt 0); AuthorizedInAd=$authorized
+        HostsActiveDhcp=$(if ($scopesRead) { [bool](@($scopes | Where-Object { $_.State -eq 'Active' }).Count -gt 0) } else { $null }) })
     # Lease activity from the DHCP audit log (read-only; the log keeps one file per weekday, so ~7 days at most).
     $leaseAct = [System.Collections.Generic.List[object]]::new()
     $row = [ordered]@{ Status='Unavailable'; AuditLogEnabled=$null; NewLeases=$null; Renewals=$null; Releases=$null; LastLeaseEvent=''; CoverageDays=$null; Reason='' }

@@ -8,14 +8,13 @@
     file is executed directly with -TargetComputerNames (see its own "only runs when executed
     directly" guard at the bottom), never on dot-source.
 
-    NOT covered here (deliberately, not an oversight): Get-AdServerCandidate,
-    Invoke-RemoteDiscoveryRun, and Get-FleetTargetPowerShellInfo. All three are thin wrappers
-    around real ADSI/WinRM I/O with no seam Pester's Mock can reach (raw .NET object
-    construction, or a runspace pool dispatching a real New-PSSession, not a mockable command) -
-    faking that contract would test an imagined API surface, not real behavior. Each was instead
-    verified live against this session's actual lab domain before being
-    considered done - see the session notes/commit for that run's result rather than a mocked
-    unit test standing in for it.
+    NOT covered here (deliberately, not an oversight): Get-AdServerCandidate and
+    Get-FleetTargetPowerShellInfo. Both are thin wrappers around real ADSI/WinRM I/O with no seam
+    Pester's Mock can reach (raw .NET object construction, or a runspace pool dispatching a real
+    New-PSSession, not a mockable command) - faking that contract would test an imagined API
+    surface, not real behavior. Each was instead verified live against a lab domain.
+    Invoke-RemoteDiscoveryRun's own decisions (which port, what is deleted when, what is put back,
+    which status) are covered with the transport faked; the transport itself needs a live run.
 #>
 
 BeforeAll {
@@ -125,6 +124,18 @@ Describe 'Test-WinRmPort and Invoke-SubnetWinRmScan' {
         } finally { $listener.Stop() }
     }
 
+    It 'finds a host that answers on only one of the ports, and scans HTTP and HTTPS by default' {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $spare = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start(); $spare.Start()
+        try {
+            $closed = $spare.LocalEndpoint.Port; $spare.Stop()
+            @(Invoke-SubnetWinRmScan -HostList '127.0.0.1' -Port $closed, $listener.LocalEndpoint.Port -TimeoutMs 500).Count | Should -Be 1
+        } finally { $listener.Stop() }
+        $default = (Get-Command Invoke-SubnetWinRmScan).ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParameterAst] -and $n.Name.VariablePath.UserPath -eq 'Port' }, $true)[0].DefaultValue.Extent.Text
+        $default | Should -Match '5985.*5986'
+    }
+
     It 'returns cleanly (no error, zero results) for an empty host list' {
         { $script:emptyScanResult = Invoke-SubnetWinRmScan -HostList @() } | Should -Not -Throw
         $script:emptyScanResult.Count | Should -Be 0
@@ -166,9 +177,251 @@ Describe 'ConvertTo-CredentialFromEncodedLines' {
     }
 }
 
+Describe 'WinRM bootstrap: only what is missing, and all of it put back' {
+    BeforeAll {
+        function New-State([hashtable]$Change = @{}) {
+            $s = @{ StartMode = 'Auto'; State = 'Running'; Listeners = @('*+HTTP:5985'); FirewallRule = 'True'; PolicyManaged = $false }
+            foreach ($k in $Change.Keys) { $s[$k] = $Change[$k] }
+            [pscustomobject]$s
+        }
+    }
+    It 'plans only the missing parts: <Want>' -ForEach @(
+        @{ Change = @{ FirewallRule = 'False' };                                                               Want = 'FirewallRule' }
+        @{ Change = @{ StartMode = 'Disabled'; State = 'Stopped' };                                            Want = 'StartMode,State' }
+        @{ Change = @{ State = 'Stopped'; Listeners = @(); FirewallRule = 'False' };                            Want = 'State,Listeners,FirewallRule' }
+        @{ Change = @{ StartMode = 'Disabled'; State = 'Stopped'; Listeners = @(); FirewallRule = 'False' };    Want = 'StartMode,State,Listeners,FirewallRule' }
+    ) { (@(Get-WinRmChangePlan -State (New-State $Change)) -join ',') | Should -Be $Want }
+
+    It 'refuses to touch a server with its own setup: <Case>' -ForEach @(
+        @{ Case = 'an HTTPS listener';               Change = @{ State = 'Stopped'; Listeners = @('*+HTTP:5985', '*+HTTPS:5986') }; Why = '*listeners of its own*HTTPS:5986*' }
+        @{ Case = 'a custom port';                   Change = @{ State = 'Stopped'; Listeners = @('*+HTTP:8080') };                 Why = '*listeners of its own*8080*' }
+        @{ Case = 'a listener on one address';       Change = @{ FirewallRule = 'False'; Listeners = @('IP:10.0.0.5+HTTP:5985') };  Why = '*listeners of its own*' }
+        @{ Case = 'Group Policy';                    Change = @{ State = 'Stopped'; PolicyManaged = $true };                        Why = '*Group Policy*' }
+        @{ Case = 'a service between two states';    Change = @{ State = 'Stop Pending' };                                          Why = '*Stop Pending*' }
+        @{ Case = 'nothing missing on the server';   Change = @{};                                                                  Why = '*already set up*' }
+    ) { { Get-WinRmChangePlan -State (New-State $Change) } | Should -Throw $Why }
+
+    It 'reads the whole setup, and fails when a part of it cannot be read' {
+        Mock Get-CimInstance -RemoveParameterType CimSession { [pscustomobject]@{ StartMode = 'Manual'; State = 'Stopped' } }
+        Mock Get-NetFirewallRule -RemoveParameterType CimSession { [pscustomobject]@{ Name = 'WINRM-HTTP-In-TCP-PUBLIC'; Enabled = 'True' }, [pscustomobject]@{ Name = 'WINRM-HTTP-In-TCP'; Enabled = 'False' } }
+        $script:EnumKeyCode = 0
+        Mock Invoke-CimMethod -RemoveParameterType CimSession {
+            switch ($MethodName) {
+                'EnumKey'       { [pscustomobject]@{ ReturnValue = $script:EnumKeyCode; sNames = @('*+HTTP', '*+HTTPS') } }
+                'GetDWORDValue' { [pscustomobject]@{ ReturnValue = 0; uValue = $(if ($Arguments.sSubKeyName -like '*HTTPS') { 5986 } else { 5985 }) } }
+                'EnumValues'    { [pscustomobject]@{ ReturnValue = 2; sNames = $null } }
+            }
+        }
+        $s = Get-RemoteWinRmState -CimSession 'cim'
+        "$($s.StartMode)|$($s.State)|$($s.Listeners -join ',')|$($s.FirewallRule)|$($s.PolicyManaged)" | Should -Be 'Manual|Stopped|*+HTTP:5985,*+HTTPS:5986|False|False'
+        $script:EnumKeyCode = 5
+        { Get-RemoteWinRmState -CimSession 'cim' } | Should -Throw '*code 5*'
+    }
+    It 'makes one change and waits until the target shows it: <Part>, undo <Undo>' -ForEach @(
+        @{ Part = 'StartMode'; Undo = $false; Before = 'Disabled'; After = 'Manual';   Sent = 'ChangeStartMode Manual' }
+        @{ Part = 'StartMode'; Undo = $true;  Before = 'Manual';   After = 'Disabled'; Sent = 'ChangeStartMode Disabled' }
+        @{ Part = 'State';     Undo = $false; Before = 'Stopped';  After = 'Running';  Sent = 'StartService ' }
+        @{ Part = 'State';     Undo = $true;  Before = 'Running';  After = 'Stopped';  Sent = 'StopService ' }
+        @{ Part = 'Listeners'; Undo = $false; Before = '';         After = '*+HTTP:5985'; Sent = 'Create cmd.exe /c winrm create winrm/config/Listener?Address=*+Transport=HTTP' }
+        @{ Part = 'Listeners'; Undo = $true;  Before = '*+HTTP:5985'; After = '';      Sent = 'Create cmd.exe /c winrm delete winrm/config/Listener?Address=*+Transport=HTTP' }
+        @{ Part = 'FirewallRule'; Undo = $false; Before = 'False'; After = 'True';     Sent = 'firewall WINRM-HTTP-In-TCP True' }
+        @{ Part = 'FirewallRule'; Undo = $true;  Before = 'True';  After = 'False';    Sent = 'firewall WINRM-HTTP-In-TCP False' }
+    ) {
+        $script:Now = $Before; $script:Then = $After; $script:Log = @(); $script:Field = $Part
+        Mock Start-Sleep { $script:Now = $script:Then }   # the target needs a moment
+        Mock Get-RemoteWinRmState { [pscustomobject]@{ $script:Field = $script:Now } }
+        Mock Invoke-CimMethod -RemoveParameterType CimSession { $script:Log += "$MethodName $($Arguments.Values)"; [pscustomobject]@{ ReturnValue = 0 } }
+        Mock Set-NetFirewallRule -RemoveParameterType CimSession { $script:Log += "firewall $Name $Enabled" }
+        Set-RemoteWinRmPart -CimSession 'cim' -Part $Part -Undo:$Undo
+        $script:Log | Should -Be $Sent
+        # Already as wanted: nothing is sent.
+        $script:Log = @(); Set-RemoteWinRmPart -CimSession 'cim' -Part $Part -Undo:$Undo
+        $script:Log.Count | Should -Be 0
+    }
+    It 'does not believe a change the target never shows, or one it rejects' {
+        Mock Start-Sleep { }
+        Mock Get-RemoteWinRmState { [pscustomobject]@{ State = 'Running' } }
+        $script:Code = 0; Mock Invoke-CimMethod -RemoveParameterType CimSession { [pscustomobject]@{ ReturnValue = $script:Code } }
+        { Set-RemoteWinRmPart -CimSession 'cim' -Part State -Undo -TimeoutSeconds 0 } | Should -Throw "*did not become 'Stopped'*"
+        $script:Code = 5
+        { Set-RemoteWinRmPart -CimSession 'cim' -Part State -Undo } | Should -Throw '*StopService returned code 5*'
+    }
+    It 'records each change before trying it, and changes nothing when the setup cannot be read' {
+        Mock New-DcomCimSession { 'cim' }; Mock Remove-CimSession -RemoveParameterType CimSession { }
+        Mock Get-RemoteWinRmState { New-State @{ State = 'Stopped'; FirewallRule = 'False' } }
+        Mock Set-RemoteWinRmPart { if ($Part -eq 'FirewallRule') { throw 'access denied' } }
+        $changed = [System.Collections.Generic.List[string]]::new()
+        { Enable-RemoteWinRm -ComputerName 'srv1' -Changed $changed } | Should -Throw '*FirewallRule: access denied*'
+        $changed -join ',' | Should -Be 'State,FirewallRule'
+        Mock Get-RemoteWinRmState { throw 'RPC server unavailable' }
+        $changed.Clear()
+        { Enable-RemoteWinRm -ComputerName 'srv1' -Changed $changed } | Should -Throw '*RPC*'
+        $changed.Count | Should -Be 0
+    }
+    It 'puts back the recorded parts only, last one first, and names each one that fails' {
+        Mock New-DcomCimSession { 'cim' }; Mock Remove-CimSession -RemoveParameterType CimSession { }
+        $script:Log = @()
+        Mock Set-RemoteWinRmPart { $script:Log += "$Part undo=$Undo"; if ($Part -eq 'State') { throw 'StopService returned code 5' } }
+        { Disable-RemoteWinRm -ComputerName 'srv1' -Changed 'StartMode', 'State', 'FirewallRule' } | Should -Throw '*State: StopService returned code 5*'
+        $script:Log -join ',' | Should -Be 'FirewallRule undo=True,State undo=True,StartMode undo=True'
+    }
+}
+
+Describe 'Invoke-RemoteDiscoveryRun' {
+    # The "target" is a pair of folders under TestDrive: the script blocks this function sends over
+    # WinRM run here against those folders, so every copy and every deletion is real. Faked is only
+    # what would touch a machine: the session, the scheduled task and the WinRM changes.
+    BeforeAll {
+        $script:Toolkit = Join-Path $TestDrive 'toolkit'
+        New-Item -ItemType Directory -Path $Toolkit -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Toolkit 'Discover-WindowsServer.ps1') -Value '# engine'
+        $script:RunName = 'Discover-WindowsServer_SRV1_20260101_010101'
+        function Invoke-Target([hashtable]$Extra = @{}) {
+            $script:Eng = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            $script:Target = "$($script:Eng)-target"
+            $with = @{ EnableWinRmIfUnreachable = $true }; foreach ($k in $Extra.Keys) { $with[$k] = $Extra[$k] }
+            Invoke-RemoteDiscoveryRun -ComputerName 'srv1.corp.local' -LocalOutputRoot $script:Eng -LocalToolkitRoot $script:Toolkit -RemoteStagingPath "$($script:Target)\staging" -RemoteOutputRoot "$($script:Target)\out" -PollIntervalSeconds 0 @with
+        }
+        # A function, not a Mock: Pester keeps the type of -ToSession/-FromSession, which only accept a real session.
+        function Copy-Item {
+            [CmdletBinding()] param($Path, $LiteralPath, $Destination, $ToSession, $FromSession, [switch]$Recurse, [switch]$Force)
+            if ($LiteralPath) { return }   # branding: not under test
+            if ($FromSession -and $script:PullBack -eq 'throws') { New-Item -ItemType Directory -Path "$Destination\$($script:RunName)" -Force | Out-Null; throw 'The network connection was lost.' }
+            Microsoft.PowerShell.Management\Copy-Item -Path $Path -Destination $Destination -Recurse -Force
+            if ($FromSession -and $script:PullBack -eq 'loses a file') { Remove-Item -LiteralPath "$Destination\$($script:RunName)\evidence\data.json" }
+        }
+        function Get-TargetFile([string]$Under) { @(Get-ChildItem -LiteralPath "$($script:Target)\$Under" -Recurse -File -ErrorAction SilentlyContinue).Name | Sort-Object }
+    }
+    BeforeEach {
+        $script:OpenPorts = @(5985); $script:TaskState = 'Ready'; $script:PullBack = 'complete'; $script:CleanupFails = $false; $script:Produces = $true; $script:OwnStatus = '{"Phase":"Complete","OutputFailures":[]}'
+        Mock Test-WinRmPort { $(if ($Port) { $Port } else { 5985 }) -in $script:OpenPorts }
+        Mock Enable-RemoteWinRm { $Changed.Add('State'); $Changed.Add('FirewallRule') }
+        Mock Disable-RemoteWinRm { }
+        Mock Wait-ForWinRmPort { $true }
+        Mock New-PSSession { [pscustomobject]@{ Name = 'fake' } }
+        Mock Remove-PSSession -RemoveParameterType Session { }
+        Mock Stop-ScheduledTask { }; Mock Unregister-ScheduledTask { }
+        Mock Invoke-Command -RemoveParameterType Session {
+            $text = $ScriptBlock.ToString()
+            if ($text -match 'New-ScheduledTaskAction') {
+                # Never run for real: it registers a SYSTEM task. Leave behind what the engine would.
+                Set-Content -LiteralPath "$($ArgumentList[2])\fleet-task-log.txt" -Value 'log'
+                if ($script:Produces) {
+                    $run = "$($ArgumentList[2])\$($script:RunName)"; New-Item -ItemType Directory -Path "$run\evidence\status" -Force | Out-Null
+                    Set-Content -LiteralPath "$run\evidence\status\status.json" -Value $script:OwnStatus
+                    Set-Content -LiteralPath "$run\evidence\data.json" -Value 'collected'; Set-Content -LiteralPath "$run\report.html" -Value 'report'
+                }
+                return 'Running'
+            }
+            if ($text -match 'Get-ScheduledTask ') { return $script:TaskState }
+            if ($text -match 'Unregister-ScheduledTask' -and $script:CleanupFails) { throw 'the session was closed' }
+            & $ScriptBlock @ArgumentList
+        }
+
+    }
+
+    It 'removes everything from the target once the results are confirmed here' {
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Succeeded'; $r.ErrorMessage | Should -Be ''
+        Get-Content -LiteralPath "$($r.LocalResultPath)\evidence\data.json" | Should -Be 'collected'
+        Get-TargetFile '' | Should -BeNullOrEmpty
+        Should -Invoke Enable-RemoteWinRm -Times 0 -Exactly; Should -Invoke Disable-RemoteWinRm -Times 0 -Exactly
+        Should -Invoke New-PSSession -Times 0 -Exactly -ParameterFilter { $UseSSL }
+    }
+    It 'uses an existing HTTPS listener and changes nothing about WinRM' {
+        $script:OpenPorts = @(5986)
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Succeeded'; $r.WinRmEnabledByThisTool | Should -BeFalse
+        Should -Invoke New-PSSession -Times 1 -Exactly -ParameterFilter { $UseSSL }
+        Should -Invoke Enable-RemoteWinRm -Times 0 -Exactly; Should -Invoke Disable-RemoteWinRm -Times 0 -Exactly
+    }
+    It 'reports a target that answers on neither port, and changes nothing without the switch' {
+        $script:OpenPorts = @()
+        $r = Invoke-Target @{ EnableWinRmIfUnreachable = $false }
+        $r.Status | Should -Be 'Unreachable'; $r.ErrorMessage | Should -Match '5985.*5986'; $r.EndTime | Should -Not -BeNullOrEmpty
+        Should -Invoke Enable-RemoteWinRm -Times 0 -Exactly
+    }
+
+    It 'keeps the output on the target when the copy back <Fault>' -ForEach @(@{ Fault = 'throws' }, @{ Fault = 'loses a file' }) {
+        $script:PullBack = $Fault
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Failed'; $r.LocalResultPath | Should -BeNullOrEmpty
+        $r.ErrorMessage | Should -Match 'Copying the results back failed'
+        $r.ErrorMessage | Should -Match ('kept on the target, in ' + [regex]::Escape("$($script:Target)\out"))
+        Get-TargetFile 'out' | Should -Contain 'data.json'
+        Get-TargetFile 'staging' | Should -BeNullOrEmpty
+        # Half a run must not look like a whole one to the rollup.
+        @(Get-ChildItem -LiteralPath $script:Eng -Directory -Filter 'Discover-WindowsServer_*').Count | Should -Be 0
+    }
+    It 'keeps what a timed-out run had collected' {
+        $script:TaskState = 'Running'
+        $r = Invoke-Target @{ TimeoutMinutes = 0 }
+        $r.Status | Should -Be 'TimedOut'; $r.ErrorMessage | Should -Match 'kept on the target'
+        Get-TargetFile 'out' | Should -Contain 'data.json'
+    }
+    It 'removes the output folder when the run collected nothing' {
+        $script:Produces = $false
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Failed'; $r.ErrorMessage | Should -Not -Match 'kept on the target'
+        Get-TargetFile '' | Should -BeNullOrEmpty
+    }
+    It 'is Partial, not Succeeded, when the scan itself <Case>' -ForEach @(
+        @{ Case = 'stopped half-way';                     Own = '{"Phase":"Collecting","OutputFailures":[]}';                        Says = 'stopped before it finished' }
+        @{ Case = 'left no readable status';              Own = '';                                                                  Says = 'stopped before it finished' }
+        @{ Case = 'could not write part of its output';   Own = '{"Phase":"Complete","OutputFailures":["Dataset export failed."]}';  Says = 'Dataset export failed' }
+    ) {
+        $script:OwnStatus = $Own
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Partial'; $r.ErrorMessage | Should -Match $Says
+        Test-Path -LiteralPath "$($r.LocalResultPath)\report.html" | Should -BeTrue
+        Get-TargetFile '' | Should -BeNullOrEmpty -Because 'everything the target had was copied back'
+    }
+    It 'is Partial, not Succeeded, when cleanup on the target cannot be confirmed' {
+        $script:CleanupFails = $true
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Partial'; $r.ErrorMessage | Should -Match 'could not be confirmed.*session was closed'
+        Test-Path -LiteralPath "$($r.LocalResultPath)\report.html" | Should -BeTrue
+    }
+
+    It 'puts back exactly what it changed' {
+        $script:OpenPorts = @()
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Succeeded'; $r.WinRmEnabledByThisTool | Should -BeTrue; $r.WinRmChanges | Should -Be 'State, FirewallRule'
+        Should -Invoke Disable-RemoteWinRm -Times 1 -Exactly -ParameterFilter { ($Changed -join ',') -eq 'State,FirewallRule' }
+    }
+    It 'is Partial, not Succeeded, when WinRM could not be put back' {
+        $script:OpenPorts = @()
+        Mock Disable-RemoteWinRm { throw 'State: StopService returned code 5' }
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Partial'
+        $r.ErrorMessage | Should -Match 'WinRM revert failed.*StopService returned code 5'
+        Test-Path -LiteralPath "$($r.LocalResultPath)\report.html" | Should -BeTrue
+    }
+    It 'puts back a half-made change when enabling fails, and says so when that fails too' {
+        $script:OpenPorts = @()
+        Mock Enable-RemoteWinRm { $Changed.Add('StartMode'); throw 'changing StartMode: access denied' }
+        Mock Disable-RemoteWinRm { throw 'StartMode: access denied' }
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Unreachable'
+        $r.ErrorMessage | Should -Match 'enabling it remotely failed: changing StartMode.*WinRM revert failed'
+        Should -Invoke Disable-RemoteWinRm -Times 1 -Exactly -ParameterFilter { ($Changed -join ',') -eq 'StartMode' }
+        Should -Invoke New-PSSession -Times 0 -Exactly
+    }
+    It 'puts WinRM back when it never becomes reachable, and leaves a refused server alone' {
+        $script:OpenPorts = @()
+        Mock Wait-ForWinRmPort { $false }
+        (Invoke-Target).Status | Should -Be 'Unreachable'
+        Should -Invoke Disable-RemoteWinRm -Times 1 -Exactly
+        Mock Enable-RemoteWinRm { throw 'this server has WinRM listeners of its own (*+HTTPS:5986), which were left as they are' }
+        $r = Invoke-Target
+        $r.Status | Should -Be 'Unreachable'; $r.ErrorMessage | Should -Match 'left as they are'; $r.WinRmEnabledByThisTool | Should -BeFalse
+        Should -Invoke Disable-RemoteWinRm -Times 1 -Exactly   # still only the call from the first run
+    }
+}
+
 Describe 'Invoke-FleetRunsInParallel' {
-    # Invoke-RemoteDiscoveryRun itself needs real WinRM (see this file's own header for why it's
-    # deliberately not unit-tested), so these point the pool at a small fixture script that
+    # Every runspace loads its functions from a script file, which mocks cannot reach, so these
+    # point the pool at a small fixture script that
     # defines a FAKE Invoke-RemoteDiscoveryRun with the same contract (sleeps briefly, returns a
     # canned result) instead - that's enough to test the pool/polling/aggregation logic in
     # Invoke-FleetRunsInParallel itself, which is real orchestration code independent of what the
@@ -194,6 +447,21 @@ function Invoke-RemoteDiscoveryRun {
         @($results).Count | Should -Be 3
         (@($results | Where-Object { $_.Status -eq 'Succeeded' })).Count | Should -Be 3
         (@($results.ComputerName) | Sort-Object) | Should -Be @('SRV1','SRV2','SRV3')
+    }
+
+    It 'passes the chosen settings on, although loading the script resets its own parameters' {
+        # The real script's own param block in front of a fake function: that block is what overwrote them.
+        $real = (Resolve-Path (Join-Path $PSScriptRoot '..\..\tools\Invoke-FleetDiscovery.ps1')).Path
+        $paramBlock = [System.Management.Automation.Language.Parser]::ParseFile($real, [ref]$null, [ref]$null).ParamBlock.Extent.Text
+        $fake = 'function Invoke-RemoteDiscoveryRun {
+            param($ComputerName, $Credential, $LocalOutputRoot, $LocalToolkitRoot, $Mode, $ProjectType, $ComplianceLens, $TimeoutMinutes, [switch]$EnableWinRmIfUnreachable, $FleetStatusDir)
+            [pscustomobject]@{ ComputerName = $ComputerName; Status = "Succeeded"; Got = "$LocalToolkitRoot|$Mode|$ProjectType|$ComplianceLens|$TimeoutMinutes|$EnableWinRmIfUnreachable" }
+        }'
+        $fixture = Join-Path $TestDrive 'fake-fleet-with-params.ps1'
+        Set-Content -LiteralPath $fixture -Encoding utf8 -Value "$paramBlock`r`n$fake"
+        $results = Invoke-FleetRunsInParallel -TargetComputerNames 'SRV1' -LocalOutputRoot (Join-Path $TestDrive 'out-settings') -LocalToolkitRoot 'C:\Toolkit' `
+            -Mode Deep -ProjectType Decommission -ComplianceLens CMMC -TimeoutMinutes 7 -EnableWinRmIfUnreachable -ScriptPath $fixture
+        @($results)[0].Got | Should -Be 'C:\Toolkit|Deep|Decommission|CMMC|7|True'
     }
 
     It 'actually runs targets concurrently, not one at a time' {
@@ -285,5 +553,15 @@ function Invoke-RemoteDiscoveryRun {
             Wait-Job $job -Timeout 30 | Out-Null
             Remove-Job $job -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+Describe 'Invoke-FleetDiscovery.ps1 run directly' {
+    It 'exits with 1 when a target did not succeed, so a script calling it can tell' {
+        $script = (Resolve-Path (Join-Path $PSScriptRoot '..\..\tools\Invoke-FleetDiscovery.ps1')).Path
+        $exe = (Get-Process -Id $PID).Path
+        $null = & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -TargetComputerNames 'no-such-server.invalid' -EngagementFolder (Join-Path $TestDrive 'fleet') 2>&1
+        $LASTEXITCODE | Should -Be 1
+        Get-Content -LiteralPath (Join-Path $TestDrive 'fleet\fleet-run-results.json') -Raw | Should -Match 'no-such-server\.invalid'
     }
 }

@@ -200,7 +200,8 @@ function Assert-DiscoveryHttpsUrl {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Url, [Parameter(Mandatory)][string]$Name)
     $parsed = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed) -or $parsed.Scheme -ne 'https') {
-        throw ("{0} must be an absolute https:// URL - refusing to send client discovery data over '{1}'." -f $Name, $Url)
+        # Never echo the URL: a pre-signed one carries its own access key.
+        throw "$Name must be an absolute https:// URL - refusing to send client discovery data anywhere else."
     }
 }
 

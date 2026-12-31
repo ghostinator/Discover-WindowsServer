@@ -101,10 +101,25 @@ function Get-RbClientHeadlines {
             Topic    = [string]$f.Category
             WhatWeFound = [string]$f.Title
             WhyItMatters = [string]$f.WhyItMattersForScoping
-            WhatWeNeed   = [string]$f.SuggestedValidationQuestion
         })
     }
     return ,@($out)
+}
+
+function Hide-RbIdentifier {
+    <#
+        Share and printer names are the only text a client table shows that somebody typed on the
+        server, and people put server names and addresses in them. Removes UNC hosts, IPv4
+        addresses and this server's own name (short or fully qualified).
+        ponytail: pattern-based - another machine's bare short name typed into a name still passes.
+    #>
+    param([object]$Context, [AllowNull()][string]$Text)
+    $patterns = @('(?<=\\\\)[^\\\s]+', '\b\d{1,3}(?:\.\d{1,3}){3}\b')
+    if ($Context.ComputerName) {
+        $patterns += '(?i)(?<![a-z0-9])' + [regex]::Escape([string]$Context.ComputerName) + '(?:\.[a-z0-9-]+)*(?![a-z0-9])'
+    }
+    foreach ($p in $patterns) { $Text = [regex]::Replace($Text, $p, '[removed]') }
+    return $Text
 }
 
 function ConvertTo-RbHtmlEncoded {
@@ -385,14 +400,15 @@ function Get-RbClientModel {
     if (Test-RbClientSafeDataset -Context $Context -Name 'SmbShares') {
         $shareRows = Get-RbRows -Context $Context -Name 'SmbShares'
         $shares = @($shareRows | Where-Object { $_.IsUserShare } |
-            ForEach-Object { [pscustomobject]@{ 'Shared folder' = [string]$_.Name; Description = [string]$_.Description } })
+            # Name only: a share's Description is free text and stays in the internal report.
+            ForEach-Object { [pscustomobject]@{ 'Shared folder' = (Hide-RbIdentifier -Context $Context -Text $_.Name) } })
     }
 
     $printers = @()
     if (Test-RbClientSafeDataset -Context $Context -Name 'Printers') {
         $printerRows = Get-RbRows -Context $Context -Name 'Printers'
         $printers = @($printerRows | Where-Object { $_.Shared } |
-            ForEach-Object { [pscustomobject]@{ Printer = [string]$_.Name; 'Specialty / label printer' = [string]$_.IsLabelPrinter } })
+            ForEach-Object { [pscustomobject]@{ Printer = (Hide-RbIdentifier -Context $Context -Text $_.Name); 'Specialty / label printer' = [string]$_.IsLabelPrinter } })
     }
 
     $vendors = @()
@@ -465,13 +481,16 @@ function Get-RbClientModel {
     }
 
     $limitations = [System.Collections.Generic.List[string]]::new()
+    $incomplete = Get-IncompleteNote -Context $Context
+    if ($incomplete)              { [void]$limitations.Add($incomplete) }
     if (-not $Context.IsAdmin)    { [void]$limitations.Add('Discovery did not run with full administrative rights, so some details are incomplete.') }
     if ($Context.Mode -eq 'Fast') { [void]$limitations.Add('This was a fast scan aimed at scoping. A deeper scan is available if you need more detail.') }
     [void]$limitations.Add('Warranty status, licence entitlement and vendor support status cannot be confirmed from the server itself - those need to come from you or the vendor.')
     [void]$limitations.Add('Everything here is an indicator based on what the server reports about itself. Nothing was changed, and nothing should be acted on until you have confirmed it.')
 
     return [pscustomobject]@{
-        ComputerName   = $Context.ComputerName
+        # Not the server's name: that is a collected hostname. See Get-ClientReference.
+        Reference      = (Get-ClientReference -Context $Context)
         Generated      = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         Functions      = @(Get-LikelyServerFunctions -Context $Context)
         Classification = (Get-RbDecommissionClass -Context $Context)
@@ -489,6 +508,8 @@ function Get-RbClientModel {
         DecommissionStates = $states
         Backups        = $backups
         BackupDetected = $backupKnown
+        BackupChecked  = [bool]$Context.DataSets.Contains('BackupDiscovery')   # a check that did not run leaves no dataset
+        Incomplete     = [bool]$incomplete
         Patch          = $patch
         Readiness      = $readiness
         ReadinessSubsections = $readinessSubsections
@@ -504,12 +525,12 @@ function Write-ClientHtmlReport {
     $sb = New-Object System.Text.StringBuilder
 
     [void]$sb.AppendLine('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">')
-    [void]$sb.AppendLine(('<title>Server Discovery Summary - {0}</title>' -f (& $e $Model.ComputerName)))
+    [void]$sb.AppendLine(('<title>Server Discovery Summary - {0}</title>' -f (& $e $Model.Reference)))
     [void]$sb.AppendLine(('<style>{0}</style></head><body>' -f (Get-RbClientCss -AccentColorHex $b.Accent)))
     [void]$sb.AppendLine('<header>')
     [void]$sb.AppendLine((Get-RbLogoHtml -Branding $b))
     [void]$sb.AppendLine(('<h1>Server Discovery Summary</h1>'))
-    [void]$sb.AppendLine(('<div class="sub">{0} &middot; prepared by {1} &middot; {2}</div>' -f (& $e $Model.ComputerName), (& $e $b.Brand), (& $e $Model.Generated)))
+    [void]$sb.AppendLine(('<div class="sub">Reference {0} &middot; prepared by {1} &middot; {2}</div>' -f (& $e $Model.Reference), (& $e $b.Brand), (& $e $Model.Generated)))
     [void]$sb.AppendLine('</header><main>')
 
     [void]$sb.AppendLine('<h2>What this document is</h2>')
@@ -517,7 +538,7 @@ function Write-ClientHtmlReport {
     [void]$sb.AppendLine('<div class="callout"><b>Nothing was changed on the server.</b> The review only read configuration - it installed nothing, altered nothing, and took no data off the machine beyond what is summarised here. Everything below is our best reading of what the server reports about itself, and we need you to confirm it.</div>')
 
     [void]$sb.AppendLine('<div class="facts">')
-    [void]$sb.AppendLine(('<div class="fact"><div class="l">Server</div><div class="v">{0}</div></div>' -f (& $e $Model.ComputerName)))
+    [void]$sb.AppendLine(('<div class="fact"><div class="l">Reference</div><div class="v">{0}</div></div>' -f (& $e $Model.Reference)))
     [void]$sb.AppendLine(('<div class="fact"><div class="l">Roles identified</div><div class="v">{0}</div></div>' -f @($Model.Functions).Count))
     [void]$sb.AppendLine(('<div class="fact"><div class="l">Apparent dependency</div><div class="v">{0}</div></div>' -f (& $e $Model.Classification)))
     [void]$sb.AppendLine(('<div class="fact"><div class="l">Questions for you</div><div class="v">{0}</div></div>' -f (@($Model.QuestionGroups | ForEach-Object { $_.Group }) ).Count))
@@ -580,11 +601,15 @@ function Write-ClientHtmlReport {
     if (@($Model.Headlines).Count -gt 0) {
         [void]$sb.AppendLine('<p>These are the items most likely to affect cost, timing or risk. None of them are accusations - several may already be handled by something we cannot see from the server.</p>')
         [void]$sb.AppendLine((ConvertTo-HtmlTable -Rows $Model.Headlines -Columns @('Topic','WhatWeFound','WhyItMatters')))
+    } elseif ($Model.Incomplete) {
+        [void]$sb.AppendLine('<p>Nothing to raise from the checks that completed. Not every check did, so this is not a clean bill of health.</p>')
     } else {
         [void]$sb.AppendLine('<p>Nothing significant enough to raise here. That is a good outcome, but read the limitations at the end before treating it as a clean bill of health.</p>')
     }
 
-    if (-not $Model.BackupDetected) {
+    if (-not $Model.BackupChecked) {
+        [void]$sb.AppendLine('<div class="callout"><b>Backup:</b> this review did not check for backup software. Please confirm how the server is backed up and when a restore was last tested.</div>')
+    } elseif (-not $Model.BackupDetected) {
         [void]$sb.AppendLine('<div class="callout"><b>Backup:</b> we did not detect backup software on this server. That may simply mean it is protected at the virtualisation or storage layer, which we cannot see from inside the server. Please confirm how it is backed up and when a restore was last tested.</div>')
     } elseif (@($Model.Backups).Count -gt 0) {
         [void]$sb.AppendLine('<h3>Backup</h3>')
@@ -624,12 +649,10 @@ function Write-ClientHtmlReport {
     [void]$sb.AppendLine('</ul>')
 
     [void]$sb.AppendLine('</main><footer>')
-    [void]$sb.AppendLine(('Prepared by {0}. Read-only discovery of {1}, {2}. This document is a planning aid: the findings are indicators that require confirmation, and it does not assert compliance or non-compliance with any standard.' -f (& $e $b.Brand), (& $e $Model.ComputerName), (& $e $Model.Generated)))
+    [void]$sb.AppendLine(('Prepared by {0}. Read-only discovery, reference {1}, {2}. This document is a planning aid: the findings are indicators that require confirmation, and it does not assert compliance or non-compliance with any standard.' -f (& $e $b.Brand), (& $e $Model.Reference), (& $e $Model.Generated)))
     [void]$sb.AppendLine('</footer></body></html>')
 
-    try { $sb.ToString() | Out-File -LiteralPath $Path -Encoding UTF8 -Force } catch {
-        Write-Log -Level WARN -Message 'Client HTML report write failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context
-    }
+    $sb.ToString() | Out-File -LiteralPath $Path -Encoding UTF8 -Force -ErrorAction Stop
 }
 
 function Write-ClientMarkdownReport {
@@ -640,7 +663,7 @@ function Write-ClientMarkdownReport {
 
     [void]$sb.AppendLine('# Server Discovery Summary')
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine(('**{0}** &middot; prepared by {1} &middot; {2}' -f $Model.ComputerName, $b.Brand, $Model.Generated))
+    [void]$sb.AppendLine(('**Reference {0}** &middot; prepared by {1} &middot; {2}' -f $Model.Reference, $b.Brand, $Model.Generated))
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('## What this document is')
     [void]$sb.AppendLine('')
@@ -689,10 +712,14 @@ function Write-ClientMarkdownReport {
     [void]$sb.AppendLine('')
     if (@($Model.Headlines).Count -gt 0) {
         [void]$sb.AppendLine((ConvertTo-MarkdownTable -Rows $Model.Headlines -Columns @('Topic','WhatWeFound','WhyItMatters')))
+    } elseif ($Model.Incomplete) { [void]$sb.AppendLine('_Nothing to raise from the checks that completed. Not every check did, so this is not a clean bill of health._')
     } else { [void]$sb.AppendLine('_Nothing significant enough to raise. Read the limitations below before treating that as a clean bill of health._') }
     [void]$sb.AppendLine('')
 
-    if (-not $Model.BackupDetected) {
+    if (-not $Model.BackupChecked) {
+        [void]$sb.AppendLine('> **Backup:** this review did not check for backup software. Please confirm how the server is backed up and when a restore was last tested.')
+        [void]$sb.AppendLine('')
+    } elseif (-not $Model.BackupDetected) {
         [void]$sb.AppendLine('> **Backup:** we did not detect backup software on this server. It may be protected at the virtualisation or storage layer, which we cannot see from inside the server. Please confirm how it is backed up and when a restore was last tested.')
         [void]$sb.AppendLine('')
     }
@@ -736,19 +763,20 @@ function Invoke-DiscoveryReportBuild {
     $internalMd = Join-Path $reportDir 'internal-engineering-report.md'
     $clientHtml = Join-Path $reportDir 'client-discovery-report.html'
     $clientMd   = Join-Path $reportDir 'client-discovery-report.md'
+    $failedBefore = $Context.OutputFailures.Count
 
     try { Write-InternalMarkdownReport -Context $Context -Path $internalMd }
-    catch { Write-Log -Level ERROR -Message 'Internal markdown report failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
+    catch { Add-OutputFailure -Message 'Internal markdown report failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
 
     $model = $null
     try { $model = Get-RbClientModel -Context $Context }
-    catch { Write-Log -Level ERROR -Message 'Client report model build failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
+    catch { Add-OutputFailure -Message 'Client report model build failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
 
     if ($model) {
         try { Write-ClientHtmlReport -Context $Context -Model $model -Path $clientHtml }
-        catch { Write-Log -Level ERROR -Message 'Client HTML report failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
+        catch { Add-OutputFailure -Message 'Client HTML report failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
         try { Write-ClientMarkdownReport -Context $Context -Model $model -Path $clientMd }
-        catch { Write-Log -Level ERROR -Message 'Client markdown report failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
+        catch { Add-OutputFailure -Message 'Client markdown report failed.' -Module 'ReportBuilder' -Exception $_ -Context $Context }
     }
 
     $index = @(
@@ -762,7 +790,7 @@ function Invoke-DiscoveryReportBuild {
     )
     Add-DataSet -Context $Context -Name 'ReportIndex' -Description 'Index of generated reports and where the supporting evidence lives.' -Rows $index -Visibility 'Internal' -SourceModule 'ReportBuilder' | Out-Null
 
-    Write-Log -Level INFO -Message 'Reports generated (internal + client).' -Module 'ReportBuilder' -Context $Context
+    if ($Context.OutputFailures.Count -eq $failedBefore) { Write-Log -Level INFO -Message 'Reports generated (internal + client).' -Module 'ReportBuilder' -Context $Context }
 }
 
 Export-ModuleMember -Function `

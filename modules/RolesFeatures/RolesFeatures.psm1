@@ -406,7 +406,7 @@ function Get-DiscoveryFollowUpQuestions {
     if ($null -eq $functions) { $functions = @() }
     if ($functions.Count -gt 0) {
         Add-FollowUpQuestion -Context $Context `
-            -Question ('This server hosts the following roles: {0}. Is each role redundant elsewhere, and who owns the migration/retirement plan for each?' -f ($functions -join ', ')) `
+            -Question 'This server hosts one or more Windows server roles. Is each role redundant elsewhere, and who owns the migration/retirement plan for each?' `
             -Category 'Roles & Features' -Module $module -Audience 'Both' | Out-Null
     }
 }

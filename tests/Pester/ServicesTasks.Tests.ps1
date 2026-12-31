@@ -243,6 +243,18 @@ Describe 'Invoke-DiscoveryCollection - ScheduledTasks via Get-ScheduledTask' {
         $row.PerformsBackupExportImport | Should -BeFalse
         $row.RunsAsDomainAccount        | Should -BeFalse
     }
+
+    It 'leaves out the task a fleet run is collecting through, but still reports one left behind by an earlier run' {
+        $ctx = New-STTestContext
+        Mock -CommandName Get-ScheduledTask -ModuleName ServicesTasks -MockWith {
+            foreach ($t in @(@('DiscoverWindowsServer_80b1dc14', 'Running'), @('DiscoverWindowsServer_58d8fb9a', 'Ready'), @('DiscoverWindowsServer_Nightly', 'Running'))) {
+                [pscustomobject]@{ TaskName = $t[0]; TaskPath = '\'; State = $t[1]; Actions = @(); Principal = [pscustomobject]@{ UserId = 'SYSTEM'; GroupId = $null; RunLevel = 'Highest' } }
+            }
+        }
+        Mock -CommandName Get-ScheduledTaskInfo -ModuleName ServicesTasks -MockWith { [pscustomobject]@{ LastTaskResult = 0; LastRunTime = $null; NextRunTime = $null } }
+        $raw = Invoke-DiscoveryCollection -Context $ctx
+        ($raw.ScheduledTasks.TaskName -join ',') | Should -Be 'DiscoverWindowsServer_58d8fb9a,DiscoverWindowsServer_Nightly'
+    }
 }
 
 Describe 'Invoke-DiscoveryCollection - ScheduledTasks via schtasks.exe fallback' {
@@ -277,5 +289,49 @@ Describe 'Invoke-DiscoveryCollection - ScheduledTasks via schtasks.exe fallback'
         $raw = Invoke-DiscoveryCollection -Context $ctx
         $raw.ScheduledTasks.Count | Should -Be 0
         ($ctx.Limitations | Where-Object { $_.Message -match 'schtasks fallback did not return data' }) | Should -Not -BeNullOrEmpty
+    }
+}
+
+Describe 'The last result of a scheduled task is real or Unknown, never assumed fine' {
+    BeforeEach {
+        Mock -CommandName Invoke-CimSafe -ModuleName ServicesTasks -MockWith { @() }
+        $script:TaskText = ''
+        Mock -CommandName Invoke-CommandLineSafe -ModuleName ServicesTasks -MockWith { [pscustomobject]@{ Succeeded = $true; StdOut = $script:TaskText; StdErr = ''; ExitCode = 0; TimedOut = $false } }
+    }
+    It 'reads it from schtasks.exe, and only the failed tasks reach the failed-task rule' {
+        Mock -CommandName Get-CommandAvailable -ModuleName ServicesTasks -MockWith { $false }
+        $script:TaskText = "`"TaskName`",`"Status`",`"Task To Run`",`"Run As User`",`"Last Result`",`"Last Run Time`",`"Next Run Time`"`n" + ((@(
+            @('\Ok', '0'), @('\Failed', '1'), @('\FailedHresult', '-2147024894'), @('\NeverRun', '267011'), @('\Running', '267009'), @('\NoResult', 'N/A')
+        ) | ForEach-Object { '"{0}","Ready","a.exe","SYSTEM","{1}","x","x"' -f $_[0], $_[1] }) -join "`n")
+        $ctx = New-STTestContext
+        $raw = Invoke-DiscoveryCollection -Context $ctx
+        $t = @{}; foreach ($row in $raw.ScheduledTasks) { $t[$row.TaskName] = $row }
+        foreach ($n in '\Ok', '\NeverRun', '\Running') { $t[$n].LastRunFailed | Should -BeExactly $false -Because $n }
+        foreach ($n in '\Failed', '\FailedHresult') { $t[$n].LastRunFailed | Should -BeExactly $true -Because $n }
+        ($null -eq $t['\NoResult'].LastRunFailed) | Should -BeTrue
+        $t['\NoResult'].LastTaskResult | Should -Be 'Unknown'
+        ConvertTo-DiscoveryDatasets -Context $ctx -RawData $raw
+        foreach ($m in 'Output', 'RiskEngine') { Import-Module (Join-Path $script:Root "modules\$m\$m.psm1") -Force -DisableNameChecking }
+        $rule = @($script:Config.RiskRules.rules | Where-Object { $_.condition.field -eq 'LastRunFailed' })[0]
+        (Test-RuleCondition -Context $ctx -Condition $rule.condition).Rows.TaskName | Should -Be @('\Failed', '\FailedHresult')
+    }
+    It 'is Unknown when Windows gives no information about a task' {
+        Mock -CommandName Get-CommandAvailable -ModuleName ServicesTasks -MockWith { $true }
+        Mock -CommandName Get-ScheduledTask -ModuleName ServicesTasks -MockWith { [pscustomobject]@{ TaskName = 'T'; TaskPath = '\'; State = 'Ready'; Actions = @(); Principal = [pscustomobject]@{ UserId = 'SYSTEM'; GroupId = $null; RunLevel = 'Highest' } } }
+        Mock -CommandName Get-ScheduledTaskInfo -ModuleName ServicesTasks -MockWith { }
+        $row = @((Invoke-DiscoveryCollection -Context (New-STTestContext)).ScheduledTasks)[0]
+        ($null -eq $row.LastRunFailed) | Should -BeTrue
+        $row.LastTaskResult | Should -Be 'Unknown'
+    }
+    It 'reports a limitation when no task could be read (<Case>)' -ForEach @(
+        @{ Case = 'schtasks with translated column names'; Cmdlet = $false; Text = "`"Aufgabenname`",`"Status`"`n`"\T`",`"Bereit`"" }
+        @{ Case = 'Get-ScheduledTask returned nothing';    Cmdlet = $true;  Text = '' }
+    ) {
+        Mock -CommandName Get-CommandAvailable -ModuleName ServicesTasks -MockWith { $Cmdlet }.GetNewClosure()
+        Mock -CommandName Get-ScheduledTask -ModuleName ServicesTasks -MockWith { }
+        $script:TaskText = $Text
+        $ctx = New-STTestContext
+        @((Invoke-DiscoveryCollection -Context $ctx).ScheduledTasks).Count | Should -Be 0
+        @($ctx.Limitations | Where-Object { $_.Message -match 'No scheduled task could be read' }).Count | Should -Be 1
     }
 }

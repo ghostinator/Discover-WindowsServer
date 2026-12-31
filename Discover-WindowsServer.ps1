@@ -257,3 +257,5 @@ $null = Invoke-Discovery -Context $context
 
 # Return the output path for callers / pipelines.
 $outputPath
+# 0: everything was written. 2: the run finished, but part of its output is missing (see errors.txt).
+exit $(if ($context.OutputFailures.Count) { 2 } else { 0 })

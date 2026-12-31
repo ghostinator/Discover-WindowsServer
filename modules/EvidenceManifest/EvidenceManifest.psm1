@@ -72,9 +72,10 @@ function Invoke-DiscoveryEvidenceManifest {
 
     $manifest = [System.Collections.Generic.List[object]]::new()
     $hashLines = [System.Collections.Generic.List[string]]::new()
+    $unhashed = 0
 
     try {
-        $files = Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
+        $files = Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction Stop | Where-Object {
             # Do not hash the evidence outputs themselves (they are still being written).
             ($_.DirectoryName -notlike (Join-Path $root 'evidence\manifest*')) -and
             # Nor anything still being appended to after this point. Update-StatusFile rewrites
@@ -99,10 +100,11 @@ function Invoke-DiscoveryEvidenceManifest {
                 }
                 $manifest.Add($row)
                 $hashLines.Add(("{0} *{1}" -f $hash, $rel))
-            } catch { }
+            } catch { $unhashed++ }
         }
+        if ($unhashed) { Add-OutputFailure -Context $Context -Module 'EvidenceManifest' -Message "$unhashed file(s) could not be hashed and are missing from the evidence manifest." }
     } catch {
-        Write-Log -Level WARN -Message 'Evidence manifest enumeration failed.' -Module 'EvidenceManifest' -Exception $_ -Context $Context
+        Add-OutputFailure -Message 'Evidence manifest enumeration failed.' -Module 'EvidenceManifest' -Exception $_ -Context $Context
     }
 
     # Resolved effective parameters - what makes the run reproducible, and exactly the kind of
@@ -125,9 +127,9 @@ function Invoke-DiscoveryEvidenceManifest {
         UnhashedReason='Still being written when the manifest is generated, so any hash recorded here would be stale on arrival. Absence from the manifest is expected and is not evidence of tampering.'
     }
 
-    try { ($collectionMeta | ConvertTo-Json -Depth 6) | Out-File -LiteralPath (Join-Path $evidenceDir 'collection-metadata.json') -Encoding UTF8 -Force } catch { }
-    try { Write-ObjectListToCsv -Rows @($manifest) -Path (Join-Path $evidenceDir 'evidence-manifest.csv') | Out-Null } catch { }
-    try { ($hashLines -join [Environment]::NewLine) | Out-File -LiteralPath (Join-Path $evidenceDir 'hashes.sha256') -Encoding UTF8 -Force } catch { }
+    try { ($collectionMeta | ConvertTo-Json -Depth 6) | Out-File -LiteralPath (Join-Path $evidenceDir 'collection-metadata.json') -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Module 'EvidenceManifest' -Message 'The manifest copy of collection-metadata.json could not be written.' -Exception $_ }
+    try { Write-ObjectListToCsv -Rows @($manifest) -Path (Join-Path $evidenceDir 'evidence-manifest.csv') | Out-Null } catch { Add-OutputFailure -Context $Context -Module 'EvidenceManifest' -Message 'evidence-manifest.csv could not be written.' -Exception $_ }
+    try { ($hashLines -join [Environment]::NewLine) | Out-File -LiteralPath (Join-Path $evidenceDir 'hashes.sha256') -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Module 'EvidenceManifest' -Message 'hashes.sha256 could not be written.' -Exception $_ }
 
     Add-DataSet -Context $Context -Name 'EvidenceManifest' -Description 'SHA256 hashes and sensitivity of completed output files.' -Rows @($manifest) -Visibility 'Internal' -IncludeInWorkbook $false -SourceModule 'EvidenceManifest' | Out-Null
 
@@ -139,7 +141,7 @@ function Invoke-DiscoveryEvidenceManifest {
         $safe  = ConvertTo-SafeFileName -Name 'EvidenceManifest'
         if ($Context.Paths.Contains('Csv'))  { Write-ObjectListToCsv  -Rows @($manifest) -Path (Join-Path $Context.Paths['Csv']  ("{0}.csv"  -f $safe)) -Delimiter $delim | Out-Null }
         if ($Context.Paths.Contains('Json')) { Write-ObjectListToJson -InputObject @($manifest) -Path (Join-Path $Context.Paths['Json'] ("{0}.json" -f $safe)) | Out-Null }
-    } catch { }
+    } catch { Add-OutputFailure -Context $Context -Module 'EvidenceManifest' -Message 'The EvidenceManifest dataset could not be exported.' -Exception $_ }
 
     Write-Log -Level INFO -Message ("Evidence manifest hashed {0} file(s)." -f $manifest.Count) -Module 'EvidenceManifest' -Context $Context
 }

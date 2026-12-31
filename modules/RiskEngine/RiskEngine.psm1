@@ -66,6 +66,8 @@ function Test-RuleCondition {
     switch ($Condition.type) {
         'datasetNotEmpty'      { if ($exists -and $rows.Count -gt 0) { $result.Matched = $true; $result.Rows = $rows } }
         'datasetMissingOrEmpty'{ if (-not $exists -or $rows.Count -eq 0) { $result.Matched = $true; $result.Rows = @() } }
+        # Present and empty: the collector ran and found none. An absent dataset means nobody looked.
+        'datasetEmpty'         { if ($exists -and $rows.Count -eq 0) { $result.Matched = $true } }
         'datasetRowCountAtLeast' {
             # $exists is load-bearing: without it a rule omitting 'count' gets [int]$null = 0,
             # and "0 rows >= 0" matches an ABSENT dataset, emitting a finding with no evidence
@@ -278,8 +280,13 @@ function Invoke-DiscoveryRiskAnalysis {
             $confidenceField = ''
             if ($rule.PSObject.Properties['confidenceField']) { $confidenceField = [string]$rule.confidenceField }
             $riskCategory = Get-RiskCategoryForRule -Rule $rule
-            $clientSafe = $true
-            if ($rule.PSObject.Properties['clientSafe']) { $clientSafe = [bool]$rule.clientSafe }
+            # -is [bool]: the JSON string "false" would cast to $true.
+            $markedSafe = ($rule.clientSafe -is [bool]) -and $rule.clientSafe
+            $clientSafe = if ($rule.PSObject.Properties['clientSafe']) { $markedSafe } else { $true }
+            # The question is default-deny. It may reach a client only when the rule says so AND the
+            # text is exactly what the author wrote: no {token}, so nothing collected can be in it.
+            $questionTemplate = [string]$rule.suggestedValidationQuestion
+            $questionIsAuthored = $markedSafe -and $questionTemplate -and $questionTemplate -notmatch '[{}]'
 
             if ($emitPerRow -and $eval.Rows.Count -gt 0) {
                 $cap = 200  # avoid pathological finding explosions; note truncation
@@ -304,7 +311,8 @@ function Invoke-DiscoveryRiskAnalysis {
                         -WhyItMattersForScoping $rule.whyItMattersForScoping -PotentialProjectImpact $impact `
                         -SuggestedValidationQuestion $question -SuggestedScopeLanguage $scopeLang `
                         -LikelyAffectedWBSAreas $wbs -Subject $subject -IsEmphasized $emphasized -EmphasisReason $emphasisReason `
-                        -SourceModule $rule.sourceModule -SourceDataset $rule.sourceDataset -RiskCategory $riskCategory -ClientSafe $clientSafe
+                        -SourceModule $rule.sourceModule -SourceDataset $rule.sourceDataset -RiskCategory $riskCategory -ClientSafe $clientSafe `
+                        -QuestionClientSafe ($questionIsAuthored -and $question -ceq $questionTemplate)
                     $f.ComplianceRelevance = Get-ComplianceRelevanceForFinding -Context $Context -Finding $f -BaseRelevance $baseCompliance
                     $emitted++
                 }
@@ -312,17 +320,18 @@ function Invoke-DiscoveryRiskAnalysis {
                     Add-Limitation -Context $Context -Module 'RiskEngine' -Message ("Rule {0} matched more than {1} rows; only the first {1} findings were emitted." -f $rule.id, $cap) -Impact 'Finding volume capped' | Out-Null
                 }
             } else {
-                $question = ''
-                if ($rule.PSObject.Properties['suggestedValidationQuestion']) { $question = [string]$rule.suggestedValidationQuestion }
+                $question = $questionTemplate
                 $evidence = ''
                 if ($rule.condition.type -eq 'datasetMissingOrEmpty') { $evidence = ("Dataset '{0}' was not present or contained no rows." -f $rule.condition.dataset) }
+                elseif ($rule.condition.type -eq 'datasetEmpty') { $evidence = ("The check ran and found nothing (dataset '{0}' is empty)." -f $rule.condition.dataset) }
                 elseif ($rule.condition.dataset -and $Context.DataSets.Contains($rule.condition.dataset)) { $evidence = ("{0} matching row(s) in dataset '{1}'." -f $eval.Rows.Count, $rule.condition.dataset) }
                 $f = Add-Finding -Context $Context -Category $rule.category -Severity $rule.severity -Confidence $rule.confidence `
                     -Title $rule.title -EvidenceSource $rule.sourceDataset -Evidence $evidence `
                     -WhyItMattersForScoping $rule.whyItMattersForScoping -PotentialProjectImpact $impact `
                     -SuggestedValidationQuestion $question -SuggestedScopeLanguage $scopeLang `
                     -LikelyAffectedWBSAreas $wbs -IsEmphasized $emphasized -EmphasisReason $emphasisReason `
-                    -SourceModule $rule.sourceModule -SourceDataset $rule.sourceDataset -RiskCategory $riskCategory -ClientSafe $clientSafe
+                    -SourceModule $rule.sourceModule -SourceDataset $rule.sourceDataset -RiskCategory $riskCategory -ClientSafe $clientSafe `
+                    -QuestionClientSafe $questionIsAuthored
                 $f.ComplianceRelevance = Get-ComplianceRelevanceForFinding -Context $Context -Finding $f -BaseRelevance $baseCompliance
                 $emitted++
             }
@@ -338,7 +347,7 @@ function Invoke-DiscoveryRiskAnalysis {
                 }
             }
         } catch {
-            Write-Log -Level WARN -Message ("Rule '{0}' evaluation failed." -f $rule.id) -Module 'RiskEngine' -Exception $_ -Context $Context
+            Add-OutputFailure -Message ("Rule '{0}' evaluation failed." -f $rule.id) -Module 'RiskEngine' -Exception $_ -Context $Context
         }
     }
     $emphCount = @($Context.Findings | Where-Object { $_.IsEmphasized }).Count
@@ -475,12 +484,14 @@ function Build-ReadinessScore {
     foreach ($f in $allFindings) { $totalDeduction += (& $deductionFor $f) }
     $overallScore = [Math]::Max(0, 100 - $totalDeduction)
     $overallBand = & $getBand $overallScore
+    # Only what was found lowers the score, so a check that did not run can only make it look better.
+    $labelEnd = if (Get-IncompleteNote -Context $Context) { ' (incomplete)' } else { '' }
 
     Add-DataSet -Context $Context -Name 'ReadinessScore' -Description 'Overall server readiness score derived from findings severity and confidence.' -Rows @([pscustomobject]@{
         Score           = $overallScore
         Grade           = $overallBand.Grade
-        Label           = $overallBand.Label
-        Description     = $overallBand.Description
+        Label           = $overallBand.Label + $labelEnd
+        Description     = $overallBand.Description + $(if ($labelEnd) { ' Not every check ran and completed, so the real score may be lower.' })
         FindingsCounted = $allFindings.Count
         Caveat          = $caveat
     }) -Visibility 'Both' -SourceModule 'RiskEngine' | Out-Null
@@ -500,7 +511,7 @@ function Build-ReadinessScore {
             Subsection              = $subsection
             Score                   = $subScore
             Grade                   = $subBand.Grade
-            Label                   = $subBand.Label
+            Label                   = $subBand.Label + $labelEnd
             Categories              = ($cats -join '; ')
             FindingsCounted         = $subFindings.Count
             TopContributingFindings = ($topFindings -join '; ')
@@ -561,12 +572,12 @@ function Invoke-DiscoverySynthesis {
     <# Synthesis entry point invoked by the orchestrator after all collectors. #>
     param([object]$Context)
     Write-SectionStatus -Title 'Risk Engine' -Status 'Analyzing' -Context $Context
-    try { Invoke-DiscoveryRiskAnalysis -Context $Context } catch { Write-Log -Level ERROR -Message 'Risk analysis failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
-    try { Build-DependencyGraph -Context $Context } catch { Write-Log -Level WARN -Message 'Dependency graph build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
-    try { Build-CriticalPaths -Context $Context } catch { Write-Log -Level WARN -Message 'Critical paths build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
-    try { Build-MigrationComplexity -Context $Context } catch { Write-Log -Level WARN -Message 'Migration complexity build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
-    try { Build-WbsInputs -Context $Context } catch { Write-Log -Level WARN -Message 'WBS inputs build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
-    try { Build-ReadinessScore -Context $Context } catch { Write-Log -Level WARN -Message 'Readiness score build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
+    try { Invoke-DiscoveryRiskAnalysis -Context $Context } catch { Add-OutputFailure -Message 'Risk analysis failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
+    try { Build-DependencyGraph -Context $Context } catch { Add-OutputFailure -Message 'Dependency graph build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
+    try { Build-CriticalPaths -Context $Context } catch { Add-OutputFailure -Message 'Critical paths build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
+    try { Build-MigrationComplexity -Context $Context } catch { Add-OutputFailure -Message 'Migration complexity build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
+    try { Build-WbsInputs -Context $Context } catch { Add-OutputFailure -Message 'WBS inputs build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
+    try { Build-ReadinessScore -Context $Context } catch { Add-OutputFailure -Message 'Readiness score build failed.' -Module 'RiskEngine' -Exception $_ -Context $Context }
 }
 
 Export-ModuleMember -Function `

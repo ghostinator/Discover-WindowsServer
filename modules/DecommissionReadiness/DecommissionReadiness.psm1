@@ -123,12 +123,25 @@ function Build-DecommissionReadiness {
     $unknowns = (@($Context.Unknowns).Count -gt 0)
     $factors.Add((New-ReadinessFactor -Factor 'Unknowns that matter' -Status ($(if($unknowns){'Present'}else{'NotDetected'})) -Confidence 'Unknown' -Evidence ($(if($unknowns){("{0} unknown(s) recorded." -f @($Context.Unknowns).Count)}else{'No unknowns recorded.'})) -WhyItMatters 'Unresolved unknowns increase decommission risk.' -ValidationNeeded 'Resolve unknowns before any power-off decision.' -IsHighWeight $false))
 
+    # 'NotDetected' is only true when the collector behind the factor ran to its end. Otherwise nobody looked.
+    $source = @{
+        'Active Directory Domain Controller' = 'RolesFeatures','ActiveDirectory'; 'DNS Server' = 'RolesFeatures'; 'DHCP Server' = 'RolesFeatures'; 'CA / PKI' = 'RolesFeatures'
+        'File shares' = 'FileShares'; 'Print queues' = 'PrintServer'; 'SQL / database' = 'SQL'; 'IIS / web apps' = 'IIS'; 'Hyper-V VMs' = 'HyperV'; 'RDS' = 'RDS'
+        'NPS / RADIUS / MFA' = 'NPS_RADIUS'; 'Backup / monitoring agents' = 'BackupDR','VendorAgents'; 'Active listening ports' = 'Network'
+        'Scheduled tasks' = 'ServicesTasks'; 'Non-Microsoft services' = 'ServicesTasks'; 'Exchange Server' = 'ExchangeSmtp'; 'SMTP relay clients' = 'ExchangeSmtp'
+        'Line-of-business application engine' = 'ApplicationStacks'; 'Entra Connect sync' = 'AzureHybrid'
+    }
+    $notRun = @($Context.ExcludedModules) + @($Context.ModuleStatuses | Where-Object { $_.Outcome -ne 'Completed' -and $_.Status -ne 'NotApplicable' } | ForEach-Object { $_.ModuleName })
+    $unchecked = @($factors | Where-Object { $_.Status -eq 'NotDetected' -and @($source[$_.Factor] | Where-Object { $notRun -contains $_ }).Count })
+    foreach ($f in $unchecked) { $f.Status = 'Unknown'; $f.Confidence = 'Unknown'; $f.Evidence = 'Not checked: the collector behind this did not run, or did not finish.' }
+
     Add-DataSet -Context $Context -Name 'DecommissionReadiness' -Description 'Per-factor apparent-dependency assessment for decommission readiness.' -Rows @($factors) -Visibility 'Both' -SourceModule 'DecommissionReadiness' | Out-Null
 
     # Overall classification (indicator only, never absolute).
     $highWeightPresent = @($factors | Where-Object { $_.IsHighWeight -and $_.Status -eq 'Present' }).Count
     $anyPresent = @($factors | Where-Object { $_.Status -eq 'Present' }).Count
     $classification = if ($highWeightPresent -gt 0) { 'High apparent dependency' }
+                      elseif ($unchecked.Count) { 'Manual validation required' }   # anything lower would rest on checks that never happened
                       elseif ($anyPresent -ge 3) { 'Medium apparent dependency' }
                       elseif ($anyPresent -gt 0) { 'Low apparent dependency' }
                       else { 'Manual validation required' }
@@ -163,8 +176,9 @@ function Build-DecommissionStates {
     & $add 'Backup dependency remains' ($backup.Count -gt 0) ((@($backup | ForEach-Object { if ($_.Product) { $_.Product } else { $_.AgentName } }) | Select-Object -Unique) -join ', ') 'Retire or retarget backup jobs/agents and keep restore capability for the retention period.'
     & $add 'Monitoring dependency remains' ($monitor.Count -gt 0) ((@($monitor | ForEach-Object { $_.AgentName }) | Select-Object -Unique) -join ', ') 'Remove the device from RMM/monitoring after retirement so alerts do not go stale.'
     & $add 'SMTP relay dependency remains' ($smtp.Count -gt 0) ($(if ($smtp.Count) { '{0} confirmed client(s)' -f $smtp[0].ConfirmedClients } else { '' })) 'Move every relay client to another SMTP path.'
-    $blocked = @($list | Where-Object { $_.Applies }).Count -gt 0 -or $highWeight.Count -gt 0
-    & $add 'Ready for final dependency review' (-not $blocked) ($(if ($blocked) { 'Blocking states or high-weight roles are present.' } else { 'No blocking state detected by this run.' })) 'Run the scream-test plan and obtain owner sign-off; this is not a "safe to power off" statement.'
+    $unchecked = @(& $rows 'DecommissionReadiness' | Where-Object { $_.Evidence -like 'Not checked:*' })
+    $blocked = @($list | Where-Object { $_.Applies }).Count -gt 0 -or $highWeight.Count -gt 0 -or $unchecked.Count -gt 0
+    & $add 'Ready for final dependency review' (-not $blocked) ($(if ($unchecked.Count) { '{0} dependency check(s) did not run or did not finish: {1}.' -f $unchecked.Count, ($unchecked.Factor -join ', ') } elseif ($blocked) { 'Blocking states or high-weight roles are present.' } else { 'No blocking state detected by this run.' })) 'Run the scream-test plan and obtain owner sign-off; this is not a "safe to power off" statement.'
     & $add 'Physical removal or data destruction requires separate approval' $true 'Always applies.' 'Disk wiping, certificate of destruction and hardware disposal are separate, approved steps.'
     Add-DataSet -Context $Context -Name 'DecommissionStates' -Description 'Named decommissioning states (multiple can apply) with evidence and next step.' -Rows @($list) -Visibility 'Both' -SourceModule 'DecommissionReadiness' | Out-Null
 }
@@ -193,9 +207,9 @@ function Build-ScreamTestPlan {
 function Invoke-DiscoverySynthesis {
     param([object]$Context)
     Write-SectionStatus -Title 'Decommission Readiness' -Status 'Analyzing' -Context $Context
-    try { Build-DecommissionReadiness -Context $Context | Out-Null } catch { Write-Log -Level WARN -Message 'Decommission readiness build failed.' -Module 'DecommissionReadiness' -Exception $_ -Context $Context }
-    try { Build-DecommissionStates -Context $Context } catch { Write-Log -Level WARN -Message 'Decommission states build failed.' -Module 'DecommissionReadiness' -Exception $_ -Context $Context }
-    try { Build-ScreamTestPlan -Context $Context } catch { Write-Log -Level WARN -Message 'Scream test plan build failed.' -Module 'DecommissionReadiness' -Exception $_ -Context $Context }
+    try { Build-DecommissionReadiness -Context $Context | Out-Null } catch { Add-OutputFailure -Message 'Decommission readiness build failed.' -Module 'DecommissionReadiness' -Exception $_ -Context $Context }
+    try { Build-DecommissionStates -Context $Context } catch { Add-OutputFailure -Message 'Decommission states build failed.' -Module 'DecommissionReadiness' -Exception $_ -Context $Context }
+    try { Build-ScreamTestPlan -Context $Context } catch { Add-OutputFailure -Message 'Scream test plan build failed.' -Module 'DecommissionReadiness' -Exception $_ -Context $Context }
 }
 
 Export-ModuleMember -Function 'Get-DiscoveryModuleMetadata','Test-DiscoveryPrerequisites','Invoke-DiscoverySynthesis','Build-DecommissionReadiness','Build-ScreamTestPlan','Build-DecommissionStates'

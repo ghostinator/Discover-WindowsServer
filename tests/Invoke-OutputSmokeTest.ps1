@@ -74,7 +74,7 @@ Add-DataSet -Context $ctx -Name 'SqlInstances'     -Rows @([pscustomobject]@{ In
 Add-DataSet -Context $ctx -Name 'OdbcDsns'         -Rows @([pscustomobject]@{ DsnName='ERP'; Server='sql01'; Database='erp'; Driver='SQL Server' }) -SourceModule 'SQL' | Out-Null
 Add-DataSet -Context $ctx -Name 'IisSites'         -Rows @([pscustomobject]@{ Name='Default Web Site'; State='Started'; PhysicalPath='C:\inetpub\wwwroot' }) -SourceModule 'IIS' | Out-Null
 Add-DataSet -Context $ctx -Name 'IisAppPools'      -Rows @([pscustomobject]@{ Name='AcmePool'; IdentityType='SpecificUser'; UserName='CORP\svc-web'; UsesCustomIdentity=$true }) -SourceModule 'IIS' | Out-Null
-Add-DataSet -Context $ctx -Name 'Certificates'     -Rows @([pscustomobject]@{ Subject='CN=acme.local'; NotAfter='2026-09-01'; Thumbprint='ABC123'; ExpiringSoon=$true; HasPrivateKey=$true }) -SourceModule 'Certificates' | Out-Null
+Add-DataSet -Context $ctx -Name 'Certificates'     -Rows @([pscustomobject]@{ Subject='CN=acme.local'; NotAfter='2026-09-01'; Thumbprint='ABC123'; Expired=$false; ExpiringSoon=$true; HasPrivateKey=$true },[pscustomobject]@{ Subject='CN=old.acme.local'; NotAfter='2020-01-01'; Thumbprint='DEF456'; Expired=$true; ExpiringSoon=$false; HasPrivateKey=$false }) -SourceModule 'Certificates' | Out-Null
 Add-DataSet -Context $ctx -Name 'DomainContext'    -Rows @([pscustomobject]@{ IsDomainController=$true; HoldsFsmoRole=$true }) -SourceModule 'ActiveDirectory' | Out-Null
 Add-DataSet -Context $ctx -Name 'HyperVVMs'        -Rows @([pscustomobject]@{ Name='VM1'; State='Running'; Generation=2; HasCheckpoints=$true }) -SourceModule 'HyperV' | Out-Null
 Add-DataSet -Context $ctx -Name 'PerformanceSnapshot' -Rows @([pscustomobject]@{ CpuPercent=93 }) -SourceModule 'PerformanceSnapshot' | Out-Null
@@ -102,7 +102,8 @@ Add-Limitation -Context $ctx -Module 'SQL' -Message 'Integrated auth not attempt
 # Fingerprint matching runs between collection and synthesis (its matchers reference
 # datasets from late collectors), exactly as the orchestrator sequences it.
 Invoke-SynthesisModule -Context $ctx -Name 'Applications' -ModulesRoot (Join-Path $root 'modules') -EntryCommand 'Invoke-DiscoveryFingerprintSynthesis'
-foreach ($m in @('RiskEngine','DecommissionReadiness','ScopeLanguage','ClientInterviewPack')) {
+# The engine's own list, so a synthesis module added there is exercised here without being copied.
+foreach ($m in @($cfg.Default.synthesisModules | Where-Object { $_ -ne 'EvidenceManifest' })) {
     Invoke-SynthesisModule -Context $ctx -Name $m -ModulesRoot (Join-Path $root 'modules')
 }
 Build-ApplicationValidationMatrix -Context $ctx
@@ -115,11 +116,15 @@ Write-DiscoveryOutputs -Context $ctx
 Invoke-SynthesisModule -Context $ctx -Name 'ReportBuilder' -ModulesRoot (Join-Path $root 'modules') -EntryCommand 'Invoke-DiscoveryReportBuild'
 Invoke-SynthesisModule -Context $ctx -Name 'EvidenceManifest' -ModulesRoot (Join-Path $root 'modules') -EntryCommand 'Invoke-DiscoveryEvidenceManifest'
 Update-StatusFile -Context $ctx -Phase 'Complete' -CompletedModules 6 -TotalModules 6
-Compress-Folder -SourceFolder $out -DestinationZip (Join-Path $ctx.Paths['Archive'] 'run.zip') -ExcludeChildFolders @('archive') | Out-Null
+$zipOk = Compress-Folder -SourceFolder $out -DestinationZip (Join-Path $ctx.Paths['Archive'] 'run.zip') -ExcludeChildFolders @('archive')
 
 Write-Host ''
 Write-Host ("Run: ProjectType={0}  findings={1}  datasets={2}  questions={3}  errors={4}" -f $ProjectType, $ctx.Findings.Count, $ctx.DataSets.Count, $ctx.FollowUpQuestions.Count, $ctx.Counters.Errors)
 Write-Host ''
+# First, because it is what the engine's own exit code rests on: nothing failed on the way here.
+Assert-That -Name 'synthesis, export and report writing recorded no failure' -Ok ($ctx.OutputFailures.Count -eq 0) -Detail ($ctx.OutputFailures -join ' ')
+Assert-That -Name 'no error was logged' -Ok ($ctx.Counters.Errors -eq 0) -Detail ((@($ctx.Logs | Where-Object { $_.Level -eq 'ERROR' }) | ForEach-Object { "$($_.Module): $($_.Message) $($_.Exception)" }) -join "`n")
+Assert-That -Name 'the archive was created' -Ok $zipOk
 Write-Host '== documented artifacts exist and are non-trivial =='
 # The authoritative list lives in config/output-settings.json (requiredOutputFiles) so this
 # test and the toolkit cannot drift apart. Path-qualified copies are checked separately below.
@@ -210,6 +215,14 @@ Assert-That -Name 'client report lists application components without evidence I
 $wbsHdr = (Get-Content -LiteralPath (Join-Path $out 'reports\supporting\wbs-inputs.csv') -TotalCount 1)
 Assert-That -Name 'wbs-inputs.csv carries RiskCategory after the original columns' -Ok ($wbsHdr -match 'ValidationQuestion.*RiskCategory')
 
+# Role usage: synthesized from the seeded roles, exported, and shown in both reports.
+$usage = @(if ($ctx.DataSets.Contains('RoleUsage')) { $ctx.DataSets['RoleUsage'].Rows })
+Assert-That -Name ("RoleUsage synthesis produced a verdict for each role ({0} row(s))" -f $usage.Count) -Ok ($usage.Count -gt 0 -and @($usage | Where-Object { -not $_.Role -or -not $_.Verdict }).Count -eq 0)
+foreach ($n in @('RoleUsage','RoleUsageSummary')) {
+    $j = Get-Content -LiteralPath (Join-Path $out "evidence\data\json\$n.json") -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    Assert-That -Name "$n exported to csv\ and json\ with every row" -Ok (@($j | ForEach-Object { $_ }).Count -eq $usage.Count -and @(Import-Csv -LiteralPath (Join-Path $out "evidence\data\csv\$n.csv") -ErrorAction SilentlyContinue).Count -eq $usage.Count -and $usage.Count -gt 0)
+}
+Assert-That -Name 'internal and client reports show role usage' -Ok (($html -match 'Role Usage') -and ($clientHtml -match 'appears to be used'))
 # EvidenceManifest registers its dataset after the generic export, so it exports its own.
 Assert-That -Name 'EvidenceManifest dataset exported to csv/'  -Ok (Test-Path -LiteralPath (Join-Path $out 'evidence\data\csv\EvidenceManifest.csv'))
 Assert-That -Name 'EvidenceManifest dataset exported to json/' -Ok (Test-Path -LiteralPath (Join-Path $out 'evidence\data\json\EvidenceManifest.json'))

@@ -38,6 +38,15 @@ Describe 'Test-RuleCondition' {
         $c = New-TestContext
         (Test-RuleCondition -Context $c -Condition ([pscustomobject]@{ type='datasetNotEmpty'; dataset='Services' })).Matched | Should -BeTrue
     }
+    It 'datasetEmpty fires only when the dataset exists and holds nothing: absent means nobody looked' {
+        $c = New-DiscoveryContext -Mode Deep -Config $script:Config
+        $empty = [pscustomobject]@{ type='datasetEmpty'; dataset='D' }
+        (Test-RuleCondition -Context $c -Condition $empty).Matched | Should -BeFalse
+        Add-DataSet -Context $c -Name 'D' -Rows @() | Out-Null
+        (Test-RuleCondition -Context $c -Condition $empty).Matched | Should -BeTrue
+        Add-DataSet -Context $c -Name 'D' -Rows @([pscustomobject]@{ A = 1 }) | Out-Null
+        (Test-RuleCondition -Context $c -Condition $empty).Matched | Should -BeFalse
+    }
     It 'datasetMissingOrEmpty fires for an absent dataset' {
         $c = New-TestContext
         (Test-RuleCondition -Context $c -Condition ([pscustomobject]@{ type='datasetMissingOrEmpty'; dataset='Nope' })).Matched | Should -BeTrue
@@ -176,6 +185,24 @@ Describe 'Build-ReadinessScore' {
         { Build-ReadinessScore -Context $c } | Should -Not -Throw
         $c.DataSets['ReadinessScore'].Rows[0].Score | Should -Be 100
         $c.DataSets['ReadinessScore'].Rows[0].Grade | Should -Be 'A'
+    }
+
+    It 'is labelled "<Label>" when <Case>' -ForEach @(
+        @{ Case = 'a check failed';                      Status = 'Ready';         Outcome = 'Failed';    Label = 'Clean (incomplete)' }
+        @{ Case = 'a check timed out';                   Status = 'Ready';         Outcome = 'TimedOut';  Label = 'Clean (incomplete)' }
+        @{ Case = 'a check could not be loaded';         Status = 'ImportFailed';  Outcome = 'Skipped';   Label = 'Clean (incomplete)' }
+        @{ Case = 'a check was left out';                Status = 'Ready';         Outcome = 'Completed'; Label = 'Clean (incomplete)'; Excluded = 'SecurityPosture' }
+        @{ Case = 'the role is not on this server';      Status = 'NotApplicable'; Outcome = 'Skipped';   Label = 'Clean' }
+        @{ Case = 'only the Fast scan''s own gap is left'; Status = 'Ready';       Outcome = 'Completed'; Label = 'Clean'; Excluded = 'ConfigDependencyScan' }
+    ) {
+        $c = New-DiscoveryContext -Mode Fast -Config $script:Config
+        Add-ModuleStatus -Context $c -ModuleName 'M' -Status $Status -Outcome $Outcome | Out-Null
+        $c.ExcludedModules = @($Excluded)
+        Build-ReadinessScore -Context $c
+        $labels = @($c.DataSets['ReadinessScore'].Rows.Label) + @($c.DataSets['ReadinessScoreSubsections'].Rows.Label)
+        $labels.Count | Should -Be 6
+        @($labels | Select-Object -Unique) | Should -Be $Label
+        $c.DataSets['ReadinessScore'].Rows[0].Description -match 'real score may be lower' | Should -Be ($Label -ne 'Clean')
     }
 }
 

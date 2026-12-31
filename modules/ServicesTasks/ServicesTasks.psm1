@@ -49,6 +49,14 @@ function Test-DomainAccount {
     return $true
 }
 
+function Test-TaskResultFailed {
+    <# $true or $false from a Task Scheduler result code; $null (unknown) when there is no readable code. #>
+    param($Result)
+    $code = [long]0
+    if (-not [long]::TryParse([string]$Result, [ref]$code)) { return $null }
+    return ($code -notin 0, 267011, 267009)   # 267011: has not run yet, 267009: running now
+}
+
 function Invoke-DiscoveryCollection {
     param([object]$Context)
     $services = [System.Collections.Generic.List[object]]::new()
@@ -108,12 +116,11 @@ function Invoke-DiscoveryCollection {
                     $principal = ''
                     try { $principal = if ($t.Principal.UserId) { $t.Principal.UserId } else { $t.Principal.GroupId } } catch { }
                     $ltr = if ($info) { $info.LastTaskResult } else { $null }
-                    $failed = $false
-                    if ($null -ne $ltr) { $failed = (($ltr -ne 0) -and ($ltr -ne 267011) -and ($ltr -ne 267009)) }
+                    $failed = Test-TaskResultFailed -Result $ltr
                     $tasks.Add([pscustomobject]@{
                         TaskName=$t.TaskName; TaskPath=$t.TaskPath; State=[string]$t.State; Principal=$principal
                         RunLevel=[string]$t.Principal.RunLevel; ActionsText=$actionsText
-                        LastTaskResult=$ltr; LastRunTime=(Normalize-DateTime ($info.LastRunTime)); NextRunTime=(Normalize-DateTime ($info.NextRunTime))
+                        LastTaskResult=$(if ($null -eq $failed) { 'Unknown' } else { $ltr }); LastRunTime=(Normalize-DateTime ($info.LastRunTime)); NextRunTime=(Normalize-DateTime ($info.NextRunTime))
                         UsesUncPath=([bool]($actionsText -match '\\\\[^\\]')); LastRunFailed=$failed
                         RunsAsDomainAccount=(Test-DomainAccount -Account $principal)
                         RunsScript=([bool]($actionsText -match '(?i)\.(ps1|bat|cmd|vbs|py|js|jar)\b|powershell|cscript|wscript|python|java')); PerformsBackupExportImport=([bool]($actionsText -match '(?i)backup|export|import|robocopy|\bbcp\b|sqlcmd|\bdump\b'))
@@ -131,11 +138,12 @@ function Invoke-DiscoveryCollection {
                     if ($row.TaskName -and $row.TaskName -ne 'TaskName') {
                         $actionsText = Redact-SensitiveValue -InputString ([string]$row.'Task To Run') -Context $Context
                         $principal = [string]$row.'Run As User'
+                        $failed = Test-TaskResultFailed -Result $row.'Last Result'
                         $tasks.Add([pscustomobject]@{
                             TaskName=$row.TaskName; TaskPath=''; State=[string]$row.Status; Principal=$principal
-                            RunLevel=''; ActionsText=$actionsText; LastTaskResult=$row.'Last Result'
+                            RunLevel=''; ActionsText=$actionsText; LastTaskResult=$(if ($null -eq $failed) { 'Unknown' } else { $row.'Last Result' })
                             LastRunTime=$row.'Last Run Time'; NextRunTime=$row.'Next Run Time'
-                            UsesUncPath=([bool]($actionsText -match '\\\\[^\\]')); LastRunFailed=$false
+                            UsesUncPath=([bool]($actionsText -match '\\\\[^\\]')); LastRunFailed=$failed
                             RunsAsDomainAccount=(Test-DomainAccount -Account $principal)
                             RunsScript=([bool]($actionsText -match '(?i)\.(ps1|bat|cmd|vbs|py|js|jar)\b|powershell|cscript|wscript|python|java')); PerformsBackupExportImport=([bool]($actionsText -match '(?i)backup|export|import|robocopy|\bbcp\b|sqlcmd|\bdump\b'))
                         })
@@ -144,6 +152,12 @@ function Invoke-DiscoveryCollection {
             } else { Add-Limitation -Context $Context -Module 'ServicesTasks' -Message 'schtasks fallback did not return data.' | Out-Null }
         } catch { Add-Limitation -Context $Context -Module 'ServicesTasks' -Message 'Scheduled task fallback failed.' -Reason $_.Exception.Message | Out-Null }
     }
+
+    # Every Windows has scheduled tasks. None at all means the query failed, or that schtasks answered with translated column names.
+    if (-not $tasks.Count) { Add-Limitation -Context $Context -Module 'ServicesTasks' -Message 'No scheduled task could be read. That does not mean there are none.' | Out-Null }
+
+    # A fleet run's own task, running because it is doing this. One left behind by an earlier run is not running, so it is still reported.
+    [void]$tasks.RemoveAll({ param($t) $t.State -eq 'Running' -and $t.TaskName -match '^\\?DiscoverWindowsServer_[0-9a-f]{8}$' })
 
     return ,@{ Services=@($services); ServiceDependencies=@($deps); ScheduledTasks=@($tasks) }
 }

@@ -177,14 +177,19 @@ function Invoke-CollectionWithDeadline {
         Runs a collector's Invoke-DiscoveryCollection with a deadline. Collectors run on the engine's
         own thread, so a hung cmdlet (a remote RPC that never answers, a wedged provider) used to hang
         the entire run with no way out. The collection step runs in a child runspace of the same
-        process instead: $Context is shared by reference, so datasets, limitations and log lines the
-        collector adds are visible to the engine. On timeout the child is abandoned (Stop is asked
-        for but not waited on, because a call blocked in native code may never honour it), the module
-        is reported as a limitation, and the run carries on. Returns the collector's raw result, or
-        $null on timeout. TimeoutSeconds <= 0 runs inline as before.
+        process instead. It gets a context of its own over the same collections, so datasets,
+        limitations and log lines the collector adds are visible to the engine.
+        On timeout that context is emptied: whatever the child still does, it can no longer reach
+        this run's data, logs or folders. Then it is asked to stop, and disposed once it has. A call
+        blocked in native code may never honour that, so the wait is short and such a child is left
+        behind. The module is reported as a limitation, and the run carries on. Returns the
+        collector's raw result, or $null on timeout (which also sets -TimedOut).
+        TimeoutSeconds <= 0 runs inline as before.
     #>
-    param([object]$Context, [string]$Name, [string]$ModulesRoot, [int]$TimeoutSeconds)
+    param([object]$Context, [string]$Name, [string]$ModulesRoot, [int]$TimeoutSeconds, [ref]$TimedOut)
     if ($TimeoutSeconds -le 0) { return (Invoke-DiscoveryCollection -Context $Context) }
+    $childContext = [ordered]@{}
+    foreach ($k in $Context.Keys) { $childContext[$k] = $Context[$k] }
     $rs = [runspacefactory]::CreateRunspace($Host); $rs.Open()
     $ps = [powershell]::Create(); $ps.Runspace = $rs
     [void]$ps.AddScript({
@@ -193,10 +198,15 @@ function Invoke-CollectionWithDeadline {
         foreach ($m in 'Core', 'Output') { Import-Module (Join-Path $root "$m\$m.psm1") -Force -DisableNameChecking -Global -ErrorAction Stop }
         Import-Module (Join-Path $root "$name\$name.psm1") -Force -DisableNameChecking -Global -ErrorAction Stop
         Invoke-DiscoveryCollection -Context $ctx
-    }).AddArgument($ModulesRoot).AddArgument($Name).AddArgument($Context)
+    }).AddArgument($ModulesRoot).AddArgument($Name).AddArgument($childContext)
     $h = $ps.BeginInvoke()
     if (-not $h.AsyncWaitHandle.WaitOne($TimeoutSeconds * 1000)) {
-        try { [void]$ps.BeginStop($null, $null) } catch { }
+        $childContext.Clear()
+        try {
+            [void]$ps.BeginStop($null, $null)
+            if ($h.AsyncWaitHandle.WaitOne(2000)) { $ps.Dispose(); $rs.Dispose() }
+        } catch { }
+        if ($TimedOut) { $TimedOut.Value = $true }
         Add-Limitation -Context $Context -Module $Name -Message ("Collection did not finish within {0} seconds and was abandoned; this module's data is missing or partial." -f $TimeoutSeconds) -Impact 'Module timed out' | Out-Null
         Write-Log -Level WARN -Message ("Collection exceeded the {0}s deadline and was abandoned." -f $TimeoutSeconds) -Module $Name -Context $Context
         return $null
@@ -234,14 +244,29 @@ function Invoke-CollectorModule {
         }
 
         if ($canRun) {
+            $outcome = 'Completed'
             $raw = $null
             if (Test-ModuleCommandExists -ModuleName $Name -Command 'Invoke-DiscoveryCollection') {
                 $deadline = 600
                 try { $tv = $Context.Config.Default.defaults.moduleTimeoutSeconds; if ($null -ne $tv) { $deadline = [int]$tv } } catch { }
-                try { $raw = Invoke-CollectionWithDeadline -Context $Context -Name $Name -ModulesRoot $ModulesRoot -TimeoutSeconds $deadline } catch { Write-Log -Level ERROR -Message 'Collection failed.' -Module $Name -Exception $_ -Context $Context }
+                $timedOut = $false
+                try {
+                    $raw = Invoke-CollectionWithDeadline -Context $Context -Name $Name -ModulesRoot $ModulesRoot -TimeoutSeconds $deadline -TimedOut ([ref]$timedOut)
+                    if ($timedOut) { $outcome = 'TimedOut' }
+                } catch {
+                    $outcome = 'Failed'
+                    Write-Log -Level ERROR -Message 'Collection failed.' -Module $Name -Exception $_ -Context $Context
+                    Add-Limitation -Context $Context -Module $Name -Message 'Collection failed; this module''s data is missing or partial.' -Impact 'Module failed' -Reason $_.Exception.Message | Out-Null
+                }
             }
-            if (Test-ModuleCommandExists -ModuleName $Name -Command 'ConvertTo-DiscoveryDatasets') {
-                try { ConvertTo-DiscoveryDatasets -Context $Context -RawData $raw | Out-Null } catch { Write-Log -Level ERROR -Message 'Dataset conversion failed.' -Module $Name -Exception $_ -Context $Context }
+            # Only a finished collection is converted. Converting nothing would add empty datasets,
+            # and an empty dataset means "looked, and found none" to every rule and report.
+            if ($outcome -eq 'Completed' -and (Test-ModuleCommandExists -ModuleName $Name -Command 'ConvertTo-DiscoveryDatasets')) {
+                try { ConvertTo-DiscoveryDatasets -Context $Context -RawData $raw | Out-Null } catch {
+                    $outcome = 'Failed'
+                    Write-Log -Level ERROR -Message 'Dataset conversion failed.' -Module $Name -Exception $_ -Context $Context
+                    Add-Limitation -Context $Context -Module $Name -Message 'The collected data could not be converted; this module''s data is missing or partial.' -Impact 'Module failed' -Reason $_.Exception.Message | Out-Null
+                }
             }
             if (Test-ModuleCommandExists -ModuleName $Name -Command 'Invoke-DiscoveryRiskAnalysis') {
                 try { Invoke-DiscoveryRiskAnalysis -Context $Context | Out-Null } catch { Write-Log -Level WARN -Message 'Module risk analysis failed.' -Module $Name -Exception $_ -Context $Context }
@@ -249,7 +274,6 @@ function Invoke-CollectorModule {
             if (Test-ModuleCommandExists -ModuleName $Name -Command 'Get-DiscoveryFollowUpQuestions') {
                 try { Get-DiscoveryFollowUpQuestions -Context $Context | Out-Null } catch { Write-Log -Level WARN -Message 'Follow-up question generation failed.' -Module $Name -Exception $_ -Context $Context }
             }
-            $outcome = 'Completed'
         } else {
             $outcome = 'Skipped'
             Write-Log -Level INFO -Message ("Skipped (prerequisites not met): {0}" -f $reason) -Module $Name -Context $Context
@@ -267,13 +291,15 @@ function Invoke-CollectorModule {
 function Invoke-SynthesisModule {
     param([object]$Context, [string]$Name, [string]$ModulesRoot, [string]$EntryCommand = 'Invoke-DiscoverySynthesis')
     $imported = Import-DiscoveryModuleFile -Name $Name -ModulesRoot $ModulesRoot -Context $Context
-    if (-not $imported) { return }
+    if (-not $imported) {
+        Add-OutputFailure -Context $Context -Module $Name -Message ("Synthesis module '{0}' could not be loaded." -f $Name)
+        return
+    }
     try {
-        if (Test-ModuleCommandExists -ModuleName $Name -Command $EntryCommand) {
-            & $EntryCommand -Context $Context
-        }
+        if (-not (Test-ModuleCommandExists -ModuleName $Name -Command $EntryCommand)) { throw "it does not export $EntryCommand" }
+        & $EntryCommand -Context $Context
     } catch {
-        Write-Log -Level ERROR -Message ("Synthesis module '{0}' failed." -f $Name) -Module $Name -Exception $_ -Context $Context
+        Add-OutputFailure -Context $Context -Module $Name -Message ("Synthesis module '{0}' failed." -f $Name) -Exception $_
     } finally {
         Remove-DiscoveryModuleFile -Name $Name
     }
@@ -299,7 +325,7 @@ function Save-EvidenceLogFile {
     <# Writes a run artifact into evidence\logs\ (falling back to the run root). #>
     param([object]$Context, [string]$FileName, [string]$Content)
     $dir = if ($Context.Paths -and $Context.Paths.Contains('Logs')) { $Context.Paths['Logs'] } else { $Context.OutputPath }
-    try { $Content | Out-File -LiteralPath (Join-Path $dir $FileName) -Encoding UTF8 -Force } catch { }
+    try { $Content | Out-File -LiteralPath (Join-Path $dir $FileName) -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Message "$FileName could not be written." -Exception $_ }
 }
 
 function Save-OutputCopy {
@@ -316,11 +342,11 @@ function Save-OutputCopy {
     param([object]$Context, [string]$FileName, [string]$Content, [string]$SubfolderKey)
     $root = Get-OutputTargetRoot -Context $Context
     $primary = Join-Path $root $FileName
-    try { $Content | Out-File -LiteralPath $primary -Encoding UTF8 -Force } catch { }
+    try { $Content | Out-File -LiteralPath $primary -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Message "$FileName could not be written." -Exception $_ }
     if ($SubfolderKey -and $Context.Paths.Contains($SubfolderKey)) {
         $mirror = Join-Path $Context.Paths[$SubfolderKey] $FileName
         if ($mirror -ne $primary) {
-            try { $Content | Out-File -LiteralPath $mirror -Encoding UTF8 -Force } catch { }
+            try { $Content | Out-File -LiteralPath $mirror -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Message "The $SubfolderKey copy of $FileName could not be written." -Exception $_ }
         }
     }
 }
@@ -365,10 +391,12 @@ function Build-ContextListDatasets {
         }
     }
     Add-DataSet -Context $Context -Name 'ScopingRisks' -Description 'All findings (scoping risks).' -Rows @($findRows) -Visibility 'Internal' -SourceModule 'RiskEngine' | Out-Null
-    Add-DataSet -Context $Context -Name 'FollowUpQuestions' -Description 'All follow-up / validation questions.' -Rows @($Context.FollowUpQuestions | ForEach-Object { [pscustomobject]@{ Category=$_.Category; Question=$_.Question; Audience=$_.Audience; Module=$_.Module } }) -Visibility 'Both' -SourceModule 'RiskEngine' | Out-Null
+    # Internal: these two hold every question and unknown, including the ones that quote row values.
+    # ClientInterviewQuestions is the client-facing subset.
+    Add-DataSet -Context $Context -Name 'FollowUpQuestions' -Description 'All follow-up / validation questions.' -Rows @($Context.FollowUpQuestions | ForEach-Object { [pscustomobject]@{ Category=$_.Category; Question=$_.Question; Audience=$_.Audience; Module=$_.Module } }) -Visibility 'Internal' -SourceModule 'RiskEngine' | Out-Null
     Add-DataSet -Context $Context -Name 'ScopeLanguage' -Description 'Draft scope language entries.' -Rows @($Context.ScopeLanguage | ForEach-Object { [pscustomobject]@{ Type=$_.Type; Text=$_.Text; Module=$_.Module } }) -Visibility 'Both' -SourceModule 'ScopeLanguage' | Out-Null
     Add-DataSet -Context $Context -Name 'Limitations' -Description 'Collection limitations.' -Rows @($Context.Limitations | ForEach-Object { [pscustomobject]@{ Module=$_.Module; Message=$_.Message; Impact=$_.Impact; Reason=$_.Reason } }) -Visibility 'Internal' -SourceModule 'Engine' | Out-Null
-    Add-DataSet -Context $Context -Name 'UnknownsThatMatter' -Description 'Unknowns that matter for scoping.' -Rows @($Context.Unknowns | ForEach-Object { [pscustomobject]@{ Unknown=$_.Unknown; WhyItMatters=$_.WhyItMatters; Evidence=$_.Evidence; RecommendedValidationQuestion=$_.RecommendedValidationQuestion; Module=$_.Module } }) -Visibility 'Both' -SourceModule 'RiskEngine' | Out-Null
+    Add-DataSet -Context $Context -Name 'UnknownsThatMatter' -Description 'Unknowns that matter for scoping.' -Rows @($Context.Unknowns | ForEach-Object { [pscustomobject]@{ Unknown=$_.Unknown; WhyItMatters=$_.WhyItMatters; Evidence=$_.Evidence; RecommendedValidationQuestion=$_.RecommendedValidationQuestion; Module=$_.Module } }) -Visibility 'Internal' -SourceModule 'RiskEngine' | Out-Null
 }
 
 function Write-DiscoveryMarkdownPack {
@@ -443,7 +471,8 @@ function Write-DiscoveryMarkdownPack {
     Save-OutputCopy -Context $Context -FileName 'follow-up-questions.md' -Content ($q.ToString()) -SubfolderKey 'Markdown'
 
     $ci = New-Object System.Text.StringBuilder
-    [void]$ci.AppendLine((& $header 'Client Interview / Validation Questions'))
+    # Not $header: that one prints the server's name.
+    [void]$ci.AppendLine("# Client Interview / Validation Questions$nl$nl> Generated $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')), reference $(Get-ClientReference -Context $Context). Discovery is read-only; findings are indicators requiring human validation.$nl")
     [void]$ci.AppendLine('> Client-safe. Tailored to what discovery detected. Blank answers are expected to be filled in during the interview.')
     [void]$ci.AppendLine('')
     foreach ($grp in (@($Context.FollowUpQuestions | Where-Object { $_.Audience -in @('ClientSafe','Both') }) | Group-Object Category)) {
@@ -571,9 +600,9 @@ function Write-SpecialCsvOutputs {
     param([object]$Context)
     $root = Get-OutputTargetRoot -Context $Context
     $delim = Get-CsvDelimiter -Context $Context
-    try { Write-ObjectListToCsv -Rows (Get-DatasetRowsOrEmpty -Context $Context -Name 'DependencyGraph') -Path (Join-Path $root 'dependency-graph.csv') -Delimiter $delim -Columns @('SourceType','SourceName','DependencyType','Target','Evidence','Confidence','SourceDataset','ProjectImpact','ValidationQuestion') | Out-Null } catch { }
-    try { Write-ObjectListToCsv -Rows (Get-DatasetRowsOrEmpty -Context $Context -Name 'WbsInputs') -Path (Join-Path $root 'wbs-inputs.csv') -Delimiter $delim -Columns @('Finding','Subject','PriorityForProject','SuggestedWBSArea','LaborDriver','Complexity','Evidence','SuggestedScopeNote','ValidationQuestion','RiskCategory','Confidence','SourceModule') | Out-Null } catch { }
-    try { Write-ObjectListToCsv -Rows (Get-DatasetRowsOrEmpty -Context $Context -Name 'ApplicationValidationMatrix') -Path (Join-Path $root 'application-validation-matrix.csv') -Delimiter $delim | Out-Null } catch { }
+    try { Write-ObjectListToCsv -Rows (Get-DatasetRowsOrEmpty -Context $Context -Name 'DependencyGraph') -Path (Join-Path $root 'dependency-graph.csv') -Delimiter $delim -Columns @('SourceType','SourceName','DependencyType','Target','Evidence','Confidence','SourceDataset','ProjectImpact','ValidationQuestion') | Out-Null } catch { Add-OutputFailure -Context $Context -Message 'dependency-graph.csv could not be written.' -Exception $_ }
+    try { Write-ObjectListToCsv -Rows (Get-DatasetRowsOrEmpty -Context $Context -Name 'WbsInputs') -Path (Join-Path $root 'wbs-inputs.csv') -Delimiter $delim -Columns @('Finding','Subject','PriorityForProject','SuggestedWBSArea','LaborDriver','Complexity','Evidence','SuggestedScopeNote','ValidationQuestion','RiskCategory','Confidence','SourceModule') | Out-Null } catch { Add-OutputFailure -Context $Context -Message 'wbs-inputs.csv could not be written.' -Exception $_ }
+    try { Write-ObjectListToCsv -Rows (Get-DatasetRowsOrEmpty -Context $Context -Name 'ApplicationValidationMatrix') -Path (Join-Path $root 'application-validation-matrix.csv') -Delimiter $delim | Out-Null } catch { Add-OutputFailure -Context $Context -Message 'application-validation-matrix.csv could not be written.' -Exception $_ }
 }
 
 function Write-ClientSafeSummary {
@@ -582,7 +611,7 @@ function Write-ClientSafeSummary {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine('# Server Discovery - Client Summary')
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine("> Plain-English summary of what we found on **$($Context.ComputerName)**. This is for planning and validation. Please review and correct anything that looks wrong.")
+    [void]$sb.AppendLine("> Plain-English summary of what we found on this server (reference **$(Get-ClientReference -Context $Context)**). This is for planning and validation. Please review and correct anything that looks wrong.")
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('## What this server appears to do')
     if ($funcs.Count -gt 0) { foreach ($f in $funcs) { [void]$sb.AppendLine("- $f") } } else { [void]$sb.AppendLine('- We could not automatically determine a primary role. Please help us confirm what this server is used for.') }
@@ -599,6 +628,8 @@ function Write-ClientSafeSummary {
     [void]$sb.AppendLine('- Any migration or shutdown should be validated with the owners/vendors of the systems above.')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('## Known limitations of this discovery')
+    $incomplete = Get-IncompleteNote -Context $Context
+    if ($incomplete) { [void]$sb.AppendLine("- $incomplete") }
     if (-not $Context.IsAdmin) { [void]$sb.AppendLine('- Discovery was not run with full administrative rights, so some details may be incomplete.') }
     if ($Context.Mode -eq 'Fast') { [void]$sb.AppendLine('- This was a Fast scan focused on scoping; deeper analysis is available if needed.') }
     [void]$sb.AppendLine('- Warranty, licensing entitlement, and vendor support status cannot be confirmed from the server itself.')
@@ -633,7 +664,7 @@ function Write-CollectionMetadata {
     }
     # Run provenance belongs with the evidence, not with the deliverables.
     $metaDir = if ($Context.Paths.Contains('EvidenceRoot')) { $Context.Paths['EvidenceRoot'] } else { $Context.OutputPath }
-    try { ($meta | ConvertTo-Json -Depth 8) | Out-File -LiteralPath (Join-Path $metaDir 'collection-metadata.json') -Encoding UTF8 -Force } catch { }
+    try { ($meta | ConvertTo-Json -Depth 8) | Out-File -LiteralPath (Join-Path $metaDir 'collection-metadata.json') -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Message 'collection-metadata.json could not be written.' -Exception $_ }
 }
 
 function Write-ReadmeFile {
@@ -714,7 +745,7 @@ confidential, and send only reports\client-discovery-report.html outside your te
     Save-OutputCopy -Context $Context -FileName 'README.txt' -Content $txt
     # README belongs at the run root as well - it is the map, and a map filed inside
     # one of the folders it describes is no use to whoever opens the run folder first.
-    try { $txt | Out-File -LiteralPath (Join-Path $Context.OutputPath 'README.txt') -Encoding UTF8 -Force } catch { }
+    try { $txt | Out-File -LiteralPath (Join-Path $Context.OutputPath 'README.txt') -Encoding UTF8 -Force } catch { Add-OutputFailure -Context $Context -Message 'README.txt could not be written.' -Exception $_ }
 }
 
 function Write-DiscoveryOutputs {
@@ -727,19 +758,19 @@ function Write-DiscoveryOutputs {
     # file called 'internal-report' has been emailed to a client before now.
     $reportDir = if ($Context.Paths.Contains('Reports')) { $Context.Paths['Reports'] } else { $Context.OutputPath }
     $htmlRoot = Join-Path $reportDir 'internal-engineering-report.html'
-    try { Write-HtmlReport -Context $Context -Path $htmlRoot | Out-Null } catch { Write-Log -Level ERROR -Message 'HTML report generation failed.' -Module 'Engine' -Exception $_ -Context $Context }
-    if ($Context.Paths.Contains('Internal')) {
-        try { Copy-Item -LiteralPath $htmlRoot -Destination (Join-Path $Context.Paths['Internal'] 'internal-engineering-report.html') -Force -ErrorAction SilentlyContinue } catch { }
-    }
+    try {
+        Write-HtmlReport -Context $Context -Path $htmlRoot | Out-Null
+        if ($Context.Paths.Contains('Internal')) { Copy-Item -LiteralPath $htmlRoot -Destination (Join-Path $Context.Paths['Internal'] 'internal-engineering-report.html') -Force -ErrorAction Stop }
+    } catch { Add-OutputFailure -Context $Context -Message 'HTML report generation failed.' -Exception $_ }
 
     # Interactive companion to the report above - same data (Get-InternalReportModel), a
     # sidebar nav + scrollable/filterable tables instead of one long scroll. For on-screen
     # reference; the plain report above is still the one to print or read straight through.
     $dashboardRoot = Join-Path $reportDir 'internal-dashboard-report.html'
-    try { Write-DashboardHtmlReport -Context $Context -Path $dashboardRoot | Out-Null } catch { Write-Log -Level ERROR -Message 'Dashboard HTML report generation failed.' -Module 'Engine' -Exception $_ -Context $Context }
-    if ($Context.Paths.Contains('Internal')) {
-        try { Copy-Item -LiteralPath $dashboardRoot -Destination (Join-Path $Context.Paths['Internal'] 'internal-dashboard-report.html') -Force -ErrorAction SilentlyContinue } catch { }
-    }
+    try {
+        Write-DashboardHtmlReport -Context $Context -Path $dashboardRoot | Out-Null
+        if ($Context.Paths.Contains('Internal')) { Copy-Item -LiteralPath $dashboardRoot -Destination (Join-Path $Context.Paths['Internal'] 'internal-dashboard-report.html') -Force -ErrorAction Stop }
+    } catch { Add-OutputFailure -Context $Context -Message 'Dashboard HTML report generation failed.' -Exception $_ }
 
     # Workbook -> root
     $wbHeader = '#D9EAF7'; $wbFont='Calibri'; $wbSize=11
@@ -748,17 +779,17 @@ function Write-DiscoveryOutputs {
         if ($Context.Config.Output.workbook.fontName) { $wbFont = $Context.Config.Output.workbook.fontName }
         if ($Context.Config.Output.workbook.fontSize) { $wbSize = [int]$Context.Config.Output.workbook.fontSize }
     }
-    try { Write-ExcelXmlWorkbook -Context $Context -Path (Join-Path (Get-OutputTargetRoot -Context $Context) 'workbook.xml') -HeaderColor $wbHeader -FontName $wbFont -FontSize $wbSize | Out-Null } catch { Write-Log -Level ERROR -Message 'Workbook generation failed.' -Module 'Engine' -Exception $_ -Context $Context }
+    try { Write-ExcelXmlWorkbook -Context $Context -Path (Join-Path (Get-OutputTargetRoot -Context $Context) 'workbook.xml') -HeaderColor $wbHeader -FontName $wbFont -FontSize $wbSize | Out-Null } catch { Add-OutputFailure -Message 'Workbook generation failed.' -Exception $_ -Context $Context }
 
     # Per-dataset CSV/JSON
-    try { Export-DiscoveryDatasets -Context $Context | Out-Null } catch { Write-Log -Level WARN -Message 'Dataset export failed.' -Module 'Engine' -Exception $_ -Context $Context }
+    try { Export-DiscoveryDatasets -Context $Context | Out-Null } catch { Add-OutputFailure -Message 'Dataset export failed.' -Exception $_ -Context $Context }
 
     # Special CSVs + markdown pack + client-safe + metadata + readme
-    try { Write-SpecialCsvOutputs -Context $Context } catch { Write-Log -Level WARN -Message 'Special CSV outputs failed.' -Module 'Engine' -Exception $_ -Context $Context }
-    try { Write-DiscoveryMarkdownPack -Context $Context } catch { Write-Log -Level WARN -Message 'Markdown pack failed.' -Module 'Engine' -Exception $_ -Context $Context }
-    try { Write-ClientSafeSummary -Context $Context } catch { Write-Log -Level WARN -Message 'Client-safe summary failed.' -Module 'Engine' -Exception $_ -Context $Context }
-    try { Write-CollectionMetadata -Context $Context } catch { Write-Log -Level WARN -Message 'Collection metadata failed.' -Module 'Engine' -Exception $_ -Context $Context }
-    try { Write-ReadmeFile -Context $Context } catch { }
+    try { Write-SpecialCsvOutputs -Context $Context } catch { Add-OutputFailure -Message 'Special CSV outputs failed.' -Exception $_ -Context $Context }
+    try { Write-DiscoveryMarkdownPack -Context $Context } catch { Add-OutputFailure -Message 'Markdown pack failed.' -Exception $_ -Context $Context }
+    try { Write-ClientSafeSummary -Context $Context } catch { Add-OutputFailure -Message 'Client-safe summary failed.' -Exception $_ -Context $Context }
+    try { Write-CollectionMetadata -Context $Context } catch { Add-OutputFailure -Message 'Collection metadata failed.' -Exception $_ -Context $Context }
+    try { Write-ReadmeFile -Context $Context } catch { Add-OutputFailure -Message 'README.txt failed.' -Exception $_ -Context $Context }
 }
 
 # --- Top-level driver --------------------------------------------------------
@@ -801,7 +832,7 @@ function Invoke-Discovery {
     # Discovery plan (before collectors).
     $planDir = if ($Context.Paths.Contains('EvidenceRoot')) { $Context.Paths['EvidenceRoot'] } else { $Context.OutputPath }
     $planPath = Join-Path $planDir 'discovery-plan.md'
-    try { Write-DiscoveryPlan -Context $Context -Path $planPath } catch { Write-Log -Level WARN -Message 'Discovery plan generation failed.' -Module 'Engine' -Exception $_ -Context $Context }
+    try { Write-DiscoveryPlan -Context $Context -Path $planPath } catch { Add-OutputFailure -Message 'Discovery plan generation failed.' -Exception $_ -Context $Context }
 
     # -WhatIf: show exactly what would run and stop here. No collector executes, so nothing on
     # the server is touched beyond the plan file itself - useful to show a client before a real run.
@@ -840,8 +871,8 @@ function Invoke-Discovery {
     # Synthesis phase (RiskEngine first).
     Update-StatusFile -Context $Context -Phase 'Synthesis' -CompletedModules $done -TotalModules $total
     foreach ($name in $synthesisOrder) { Invoke-SynthesisModule -Context $Context -Name $name -ModulesRoot $modulesRoot }
-    try { Build-ApplicationValidationMatrix -Context $Context } catch { }
-    try { Build-ContextListDatasets -Context $Context } catch { Write-Log -Level WARN -Message 'Context list dataset build failed.' -Module 'Engine' -Exception $_ -Context $Context }
+    try { Build-ApplicationValidationMatrix -Context $Context } catch { Add-OutputFailure -Message 'Application validation matrix build failed.' -Exception $_ -Context $Context }
+    try { Build-ContextListDatasets -Context $Context } catch { Add-OutputFailure -Message 'Context list dataset build failed.' -Exception $_ -Context $Context }
 
     # Output generation.
     Update-StatusFile -Context $Context -Phase 'Output' -CompletedModules $done -TotalModules $total
@@ -869,8 +900,7 @@ function Invoke-Discovery {
         # must be checked explicitly here or it never reaches errors.txt/warnings.txt at all.
         $zipOk = Compress-Folder -SourceFolder $Context.OutputPath -DestinationZip $zipPath -ExcludeChildFolders @('archive')
         if (-not $zipOk) {
-            $zipErr = Get-CompressFolderLastError
-            Write-Log -Level WARN -Message ("Archive creation failed.{0}" -f $(if ($zipErr) { " $zipErr" } else { '' })) -Module 'Engine' -Context $Context
+            Add-OutputFailure -Context $Context -Message 'Archive creation failed.' -Exception (Get-CompressFolderLastError)
         }
     }
 
@@ -878,9 +908,12 @@ function Invoke-Discovery {
     Update-StatusFile -Context $Context -Phase 'Complete' -CompletedModules $done -TotalModules $total
     Write-Log -Level INFO -Message ("Discovery complete in {0}s. Findings={1} Datasets={2} Limitations={3}" -f ([math]::Round(($Context.EndTime-$Context.StartTime).TotalSeconds,1)), $Context.Findings.Count, $Context.DataSets.Count, $Context.Limitations.Count) -Module 'Engine' -Context $Context
 
+    if ($Context.OutputFailures.Count) {
+        Write-Log -Level ERROR -Message ("{0} part(s) of the output could not be produced, so this run is INCOMPLETE: {1}" -f $Context.OutputFailures.Count, ($Context.OutputFailures -join ' ')) -Module 'Engine' -Context $Context
+    }
     if (-not $Context.Quiet) {
         Write-Host ''
-        Write-Host ('Discovery complete. Output: {0}' -f $Context.OutputPath) -ForegroundColor Green
+        Write-Host ('{0}. Output: {1}' -f $(if ($Context.OutputFailures.Count) { 'Discovery finished, but INCOMPLETE' } else { 'Discovery complete' }), $Context.OutputPath) -ForegroundColor Green
         Write-Host ('  Findings: {0} | Datasets: {1} | Limitations: {2} | Errors: {3}' -f $Context.Findings.Count, $Context.DataSets.Count, $Context.Limitations.Count, $Context.Counters.Errors) -ForegroundColor Green
     }
     return $Context

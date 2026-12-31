@@ -57,8 +57,9 @@ function Invoke-DiscoverySynthesis {
             'Hyper-V / Cluster'   { 'Critical systems'; break }
             default               { 'General' }
         }
-        # A rule marked clientSafe:false keeps its question in the internal pack only.
-        $aud = if ($f.PSObject.Properties['ClientSafe'] -and $f.ClientSafe -eq $false) { 'Internal' } else { 'ClientSafe' }
+        # Default-deny: only a question RiskEngine confirmed as authored text goes to the client.
+        # Anything else (including a finding without the property) stays in the internal pack.
+        $aud = if ($f.PSObject.Properties['QuestionClientSafe'] -and $f.QuestionClientSafe -eq $true) { 'ClientSafe' } else { 'Internal' }
         Add-FollowUpQuestion -Context $Context -Category $cat -Question $q -Module 'ClientInterviewPack' -RelatedFinding $f.FindingId -Audience $aud | Out-Null
     }
 
@@ -77,8 +78,10 @@ function Invoke-DiscoverySynthesis {
         @{ Cat='Change sensitivity'; Q='Have there been past incidents where changes to this server caused problems we should be aware of?' }
         @{ Cat='Performance / latency'; Q='Are there any applications on this server that are sensitive to performance or latency (e.g., would be affected by a move to the cloud)?' }
         @{ Cat='Validation contacts'; Q='Who should validate each key application/function after a migration or change, and how do we reach them?' }
+        @{ Cat='Certificates'; Q='Who renews the certificates used on this server, and which applications or websites depend on them?' }
     )
-    $existingCats = @($Context.FollowUpQuestions | Select-Object -ExpandProperty Category -Unique)
+    # Only client-facing questions count as coverage; an internal one must not suppress a baseline.
+    $existingCats = @($Context.FollowUpQuestions | Where-Object { $_.Audience -in @('ClientSafe','Both') } | Select-Object -ExpandProperty Category -Unique)
     foreach ($b in $baseline) {
         if ($existingCats -notcontains $b.Cat) {
             Add-FollowUpQuestion -Context $Context -Category $b.Cat -Question $b.Q -Module 'ClientInterviewPack' -Audience 'ClientSafe' | Out-Null
@@ -89,8 +92,8 @@ function Invoke-DiscoverySynthesis {
     Add-FollowUpQuestion -Context $Context -Category 'What did we miss' -Module 'ClientInterviewPack' -Audience 'ClientSafe' `
         -Question 'Is there anything we did not ask about that, if changed, migrated, powered off, renamed, or removed, would cause problems for your team?' | Out-Null
 
-    # Dataset mirror for workbook/CSV.
-    $rows = @($Context.FollowUpQuestions | ForEach-Object { [pscustomobject]@{ Category=$_.Category; Question=$_.Question; Audience=$_.Audience; RelatedFinding=$_.RelatedFinding; Module=$_.Module } })
+    # Dataset mirror for workbook/CSV: client-facing rows only (FollowUpQuestions holds them all).
+    $rows = @($Context.FollowUpQuestions | Where-Object { $_.Audience -in @('ClientSafe','Both') } | ForEach-Object { [pscustomobject]@{ Category=$_.Category; Question=$_.Question; Audience=$_.Audience; RelatedFinding=$_.RelatedFinding; Module=$_.Module } })
     Add-DataSet -Context $Context -Name 'ClientInterviewQuestions' -Description 'Tailored client validation questions.' -Rows $rows -Visibility 'Both' -SourceModule 'ClientInterviewPack' | Out-Null
 }
 

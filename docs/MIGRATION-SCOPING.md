@@ -90,7 +90,8 @@ SMTP relay statuses (`SmtpRelayAssessment.Status`, with every applicable conditi
 | Possible SMTP client requiring validation | A client connected but no accepted message was seen | Client IP requires identification |
 | Protocol logging disabled on the relevant connector | Relay connectors have `ProtocolLoggingLevel None` | Connector logging not sufficient; observation window recommended |
 | Logs unavailable / Logs aged out / Permission failure | No usable evidence | Observation window recommended |
-| No SMTP usage found in available logs | Logs existed and showed nothing | Observation window recommended (short coverage) or *Safe to continue decommission review* (30+ days, logging on) - never "unused" |
+| Log evidence incomplete | No client seen, but some log files or Exchange settings could not be read | Observation window recommended |
+| No SMTP usage found in available logs | Logs existed, all of them were read, and they showed nothing | Observation window recommended (short coverage) or *Safe to continue decommission review* (30+ days, logging on) - never "unused" |
 
 Enabling protocol logging or extending message-tracking retention is a change the client makes;
 this toolkit never makes it.

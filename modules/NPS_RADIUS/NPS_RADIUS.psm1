@@ -60,7 +60,7 @@ function Invoke-DiscoveryCollection {
     # Authentication activity: Security log 6272 (granted) / 6273 (denied). Counts and dates only - no user or device names.
     $usage = [System.Collections.Generic.List[object]]::new()
     $days = [int]$Context.Parameters['EventLogDays']; if ($days -le 0) { $days = 14 }
-    $row = [ordered]@{ Status='Unavailable'; WindowDays=$days; Granted=$null; Denied=$null; AuditEnabled=$null; LastAuth=''; CoverageDays=$null; Reason='' }
+    $row = [ordered]@{ Status='Unavailable'; WindowDays=$days; Granted=$null; Denied=$null; AuditEnabled=$null; AuditSuccess=$null; AuditFailure=$null; LastAuth=''; CoverageDays=$null; Reason='' }
     try {
         $ev = @()
         try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName='Security'; Id=6272,6273; StartTime=(Get-Date).AddDays(-$days) } -MaxEvents 20000 -ErrorAction Stop) }
@@ -70,11 +70,11 @@ function Invoke-DiscoveryCollection {
         $row.Granted = @($ev | Where-Object { $_.Id -eq 6272 }).Count; $row.Denied = @($ev | Where-Object { $_.Id -eq 6273 }).Count
         if ($ev.Count) { $row.LastAuth = ($ev | Sort-Object TimeCreated -Descending | Select-Object -First 1).TimeCreated.ToString('yyyy-MM-dd HH:mm') }
         $row.CoverageDays = [math]::Round([math]::Min($days, ((Get-Date) - $oldest).TotalDays), 1)
-        # Is "Network Policy Server" auditing on? (subcategory GUID, so it works on any language). Without it the log is silent, not idle.
-        try {
-            $au = @(& auditpol.exe /get /subcategory:"{0CCE9243-69AE-11D9-BED3-505054503030}" /r 2>$null | ConvertFrom-Csv)
-            if ($au.Count -gt 0) { $row.AuditEnabled = [bool]([string]$au[0].'Inclusion Setting' -notmatch '(?i)no auditing' -and [string]$au[0].'Inclusion Setting') }
-        } catch { }
+        # "Network Policy Server" auditing: success writes 6272 (granted), failure writes 6273 (denied).
+        # With one of them off the log is silent about that result, not idle.
+        $au = Get-AuditSubcategoryState -SubcategoryGuid '{0CCE9243-69AE-11D9-BED3-505054503030}'
+        $row.AuditSuccess = $au.Success; $row.AuditFailure = $au.Failure
+        if ($null -ne $au.Success) { $row.AuditEnabled = [bool]($au.Success -or $au.Failure) }
     } catch { $row.Reason = $_.Exception.Message; Add-Limitation -Context $Context -Module 'NPS_RADIUS' -Message 'NPS authentication events could not be read from the Security log; whether RADIUS clients use this server is unknown.' -Reason $row.Reason | Out-Null }
     $usage.Add([pscustomobject]$row)
     return ,@{ NpsRadiusDiscovery=@($rows); NpsUsage=@($usage) }

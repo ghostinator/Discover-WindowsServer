@@ -906,9 +906,9 @@ $fleetTimer.Add_Tick({
                 $results = @($parsedResults)
                 $succeeded = @($results | Where-Object { $_.Status -eq 'Succeeded' })
                 # A revert failure (WinRM enabled by this tool, but Disable-RemoteWinRm itself
-                # failed afterward) lands in ErrorMessage on an otherwise-Succeeded result - check
-                # for that regardless of Status, since "all N succeeded" would otherwise silently
-                # hide that a target was left with WinRM enabled on real client infrastructure.
+                # failed afterward) makes a result 'Partial'. Older results files kept it as
+                # 'Succeeded' with only the message, so check for that regardless of Status:
+                # "all N succeeded" must never hide a target left with WinRM enabled.
                 $revertFailures = @($results | Where-Object { $_.WinRmEnabledByThisTool -and $_.ErrorMessage -match 'WinRM revert failed' })
                 if ($succeeded.Count -eq $results.Count -and $revertFailures.Count -eq 0) {
                     $ui['FleetStatusText'].Text = "Fleet run finished: $($succeeded.Count)/$($results.Count) succeeded. Click `"Build Rollup Report`" for the combined results."
@@ -1355,8 +1355,9 @@ $timer.Add_Tick({
             # glance. The title-bar change stays visible even from the taskbar/Alt-Tab without
             # needing this window focused; the system sound adds a non-visual cue for the same
             # reason. Both are reset back to normal the next time a run starts (Start-DiscoveryRun).
-            $window.Title = '[Run finished] Discover-WindowsServer'
-            $ui['StatusText'].Text = "Run finished! Reports are in $script:RunOutputPath\reports"
+            $problem = Get-RunProblem -RunFolder $script:RunOutputPath
+            $window.Title = if ($problem) { '[Run INCOMPLETE] Discover-WindowsServer' } else { '[Run finished] Discover-WindowsServer' }
+            $ui['StatusText'].Text = if ($problem) { "Run INCOMPLETE. $problem What there is, is in $script:RunOutputPath\reports" } else { "Run finished! Reports are in $script:RunOutputPath\reports" }
             try { [System.Media.SystemSounds]::Asterisk.Play() } catch { }
             Open-DiscoveryReportIfConfigured -OutputPath $script:RunOutputPath
             Start-DiscoveryDeliveryIfConfigured -OutputPath $script:RunOutputPath

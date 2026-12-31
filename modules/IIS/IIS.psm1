@@ -87,12 +87,20 @@ function Invoke-DiscoveryCollection {
         [pscustomobject]@{ Site=$site; Path=$path; AppPool=$pool; PhysicalPath=$phys; PathExists=$pa.PathExists; PathIsUnc=$pa.PathIsUnc; PathOutsideWebRoot=$pa.PathOutsideWebRoot }
     }
 
+    # Dataset name -> why its list could not be read. With nothing to list, appcmd ends with code 1 and
+    # no output; anything else that is not a success means nobody knows.
+    $unread = [ordered]@{}
+    $checkAppCmd = { param($Dataset, $r)
+        $said = ([string]$r.StdOut + [string]$r.StdErr + [string]$r.Error).Trim()
+        if (-not $r.Succeeded -and ($r.ExitCode -ne 1 -or $said)) { $unread[$Dataset] = "appcmd exit code '$($r.ExitCode)', timed out: $($r.TimedOut). $said" }
+    }
+
     $useWA = (Get-ModuleAvailable -Name 'WebAdministration')
     if ($useWA) { try { Import-Module WebAdministration -ErrorAction SilentlyContinue } catch { $useWA=$false } }
 
     if ($useWA -and (Get-CommandAvailable -Name 'Get-Website')) {
         try {
-            foreach ($s in (Get-Website -ErrorAction SilentlyContinue)) {
+            foreach ($s in (Get-Website -ErrorAction SilentlyContinue -ErrorVariable siteErr)) {
                 $bindText = ''
                 try { $bindText = (($s.bindings.Collection | ForEach-Object { $_.protocol + ' ' + $_.bindingInformation }) -join '; ') } catch { }
                 $auto = $null; try { $auto = [bool]$s.serverAutoStart } catch { }
@@ -117,9 +125,10 @@ function Invoke-DiscoveryCollection {
                     $auth.Add([pscustomobject]$row)
                 } catch { }
             }
-        } catch { Add-Limitation -Context $Context -Module 'IIS' -Message 'Get-Website failed; site enumeration may require elevation.' -Reason $_.Exception.Message | Out-Null }
+            if ($siteErr) { $unread['IisSites'] = [string]$siteErr[0] }
+        } catch { $unread['IisSites'] = $_.Exception.Message }
         try {
-            foreach ($ap in (Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue)) {
+            foreach ($ap in (Get-ChildItem IIS:\AppPools -ErrorAction SilentlyContinue -ErrorVariable poolErr)) {
                 $idType=''; $user=''
                 try { $idType=[string]$ap.processModel.identityType; $user=[string]$ap.processModel.userName } catch { }
                 $custom = ($idType -eq 'SpecificUser' -or ($user -and (Test-IisIdentityIsDomainAccount $user)))
@@ -129,9 +138,10 @@ function Invoke-DiscoveryCollection {
                     State=$state; AutoStart=$autoStart; StartMode=$startMode; IsElevatedIdentity=[bool]($idType -eq 'LocalSystem') })
                 if ($custom -and $user) { Add-DependencyEdge -Context $Context -SourceType 'IIS AppPool' -SourceName $ap.Name -DependencyType 'RunsAs' -Target $user -Evidence 'App pool identity' -Confidence 'Confirmed' -SourceDataset 'IisAppPools' -ProjectImpact 'Cutover Complexity' -ValidationQuestion 'Who owns this app pool identity?' | Out-Null }
             }
-        } catch { }
-        try { foreach ($a in (Get-WebApplication -ErrorAction SilentlyContinue)) { $apps.Add((& $newApp ($a.GetParentElement().Attributes['name'].Value) $a.path $a.applicationPool $a.PhysicalPath)) } } catch { }
-        try { foreach ($v in (Get-WebVirtualDirectory -ErrorAction SilentlyContinue)) { $pa = Get-IisPathAssessment -Path $v.physicalPath; $vdirs.Add([pscustomobject]@{ Path=$v.path; PhysicalPath=$v.physicalPath; PathExists=$pa.PathExists; PathIsUnc=$pa.PathIsUnc; PathOutsideWebRoot=$pa.PathOutsideWebRoot }) } } catch { }
+            if ($poolErr) { $unread['IisAppPools'] = [string]$poolErr[0] }
+        } catch { $unread['IisAppPools'] = $_.Exception.Message }
+        try { foreach ($a in (Get-WebApplication -ErrorAction SilentlyContinue -ErrorVariable appErr)) { $apps.Add((& $newApp ($a.GetParentElement().Attributes['name'].Value) $a.path $a.applicationPool $a.PhysicalPath)) }; if ($appErr) { $unread['IisApplications'] = [string]$appErr[0] } } catch { $unread['IisApplications'] = $_.Exception.Message }
+        try { foreach ($v in (Get-WebVirtualDirectory -ErrorAction SilentlyContinue -ErrorVariable vdirErr)) { $pa = Get-IisPathAssessment -Path $v.physicalPath; $vdirs.Add([pscustomobject]@{ Path=$v.path; PhysicalPath=$v.physicalPath; PathExists=$pa.PathExists; PathIsUnc=$pa.PathIsUnc; PathOutsideWebRoot=$pa.PathOutsideWebRoot }) }; if ($vdirErr) { $unread['IisVirtualDirectories'] = [string]$vdirErr[0] } } catch { $unread['IisVirtualDirectories'] = $_.Exception.Message }
     } else {
         # appcmd text parse (READ-ONLY list)
         $appcmd = Get-IisAppCmdPath
@@ -141,7 +151,7 @@ function Invoke-DiscoveryCollection {
                 $vdirPaths = @{}
                 $rv = Invoke-CommandLineSafe -FilePath $appcmd -Arguments @('list','vdir') -TimeoutSeconds 45
                 foreach ($ln in ([string]$rv.StdOut -split "`r?`n")) {
-                    $m = [regex]::Match($ln, 'VDIR\s+"([^"]+)"\s+\(physicalPath:([^)]*)\)')
+                    $m = [regex]::Match($ln, 'VDIR\s+"([^"]+)"\s+\(physicalPath:(.*)\)\s*$')
                     if ($m.Success) {
                         $vdirPaths[$m.Groups[1].Value] = $m.Groups[2].Value
                         $pa = Get-IisPathAssessment -Path $m.Groups[2].Value
@@ -151,7 +161,7 @@ function Invoke-DiscoveryCollection {
                 $sitePools = @{}
                 $ra = Invoke-CommandLineSafe -FilePath $appcmd -Arguments @('list','app') -TimeoutSeconds 45
                 foreach ($ln in ([string]$ra.StdOut -split "`r?`n")) {
-                    $m = [regex]::Match($ln, 'APP\s+"([^"/]+)(/[^"]*)"\s+\(applicationPool:([^)]*)\)')
+                    $m = [regex]::Match($ln, 'APP\s+"([^"/]+)(/[^"]*)"\s+\(applicationPool:(.*)\)\s*$')
                     if ($m.Success) {
                         $appPath = $m.Groups[2].Value
                         if ($appPath -eq '/') { $sitePools[$m.Groups[1].Value] = $m.Groups[3].Value }
@@ -178,12 +188,16 @@ function Invoke-DiscoveryCollection {
                 $rp = Invoke-CommandLineSafe -FilePath $appcmd -Arguments @('list','apppool') -TimeoutSeconds 45
                 foreach ($ln in ($rp.StdOut -split "`r?`n")) {
                     $m = [regex]::Match($ln, 'APPPOOL\s+"([^"]+)"\s+\(MgdVersion:([^,]*),MgdMode:([^,]*),state:(\w+)')
-                    if ($m.Success) { $pools.Add([pscustomobject]@{ Name=$m.Groups[1].Value; ManagedRuntimeVersion=$m.Groups[2].Value; ManagedPipelineMode=$m.Groups[3].Value; IdentityType=''; UserName=''; UsesCustomIdentity=$false; IsLegacyDotNet=([bool]($m.Groups[2].Value -match '^v[12]\.')); State=$m.Groups[4].Value; AutoStart=$null; StartMode=''; IsElevatedIdentity=$false }) }
+                    if ($m.Success) { $pools.Add([pscustomobject]@{ Name=$m.Groups[1].Value; ManagedRuntimeVersion=$m.Groups[2].Value; ManagedPipelineMode=$m.Groups[3].Value; IdentityType=''; UserName=''; UsesCustomIdentity=$null; IsLegacyDotNet=([bool]($m.Groups[2].Value -match '^v[12]\.')); State=$m.Groups[4].Value; AutoStart=$null; StartMode=''; IsElevatedIdentity=$null }) }
                 }
+                & $checkAppCmd 'IisSites' $r; & $checkAppCmd 'IisAppPools' $rp; & $checkAppCmd 'IisApplications' $ra; & $checkAppCmd 'IisVirtualDirectories' $rv
             } catch { Add-Limitation -Context $Context -Module 'IIS' -Message 'appcmd parse failed.' -Reason $_.Exception.Message | Out-Null }
-            if ($sites.Count -gt 0) { Add-Limitation -Context $Context -Module 'IIS' -Message 'IIS enumerated via appcmd (WebAdministration unavailable): app-pool identities and authentication modes were not read.' -Impact 'Partial IIS detail' | Out-Null }
-        } else { Add-Limitation -Context $Context -Module 'IIS' -Message 'No IIS management tooling available to enumerate sites.' | Out-Null }
+            if ($sites.Count -gt 0) { $unread['IisAuthentication'] = 'appcmd does not list authentication modes.'; Add-Limitation -Context $Context -Module 'IIS' -Message 'IIS enumerated via appcmd (WebAdministration unavailable): app-pool identities were not read.' -Impact 'Partial IIS detail' | Out-Null }
+        } else { $unread['IisSites'] = 'No IIS management tooling available to enumerate sites.'; Add-Limitation -Context $Context -Module 'IIS' -Message $unread['IisSites'] | Out-Null }
     }
+    # Without the sites nothing else here means much: fail, so that no report says "no IIS sites".
+    if ($unread.Contains('IisSites') -and $sites.Count -eq 0) { throw "The IIS sites could not be listed. $($unread['IisSites'])" }
+    foreach ($n in $unread.Keys) { Add-Limitation -Context $Context -Module 'IIS' -Message "$n could not be read completely; entries may be missing." -Impact 'Partial IIS detail' -Reason $unread[$n] | Out-Null }
 
     # Request activity from existing W3C logs (read-only; counts and dates only, no URLs or client IPs).
     $usage = [System.Collections.Generic.List[object]]::new()
@@ -218,7 +232,7 @@ function Invoke-DiscoveryCollection {
         if ($row.Status -ne 'Queried') { Add-Limitation -Context $Context -Module 'IIS' -Message ("IIS request activity for site '{0}' could not be read; whether it receives traffic is unknown." -f $site.Name) -Reason $row.Reason | Out-Null }
         $usage.Add([pscustomobject]$row)
     }
-    return ,@{ IisSites=@($sites); IisBindings=@($bindings); IisAppPools=@($pools); IisApplications=@($apps); IisVirtualDirectories=@($vdirs); IisAuthentication=@($auth); IisUsage=@($usage) }
+    return ,@{ IisSites=@($sites); IisBindings=@($bindings); IisAppPools=@($pools); IisApplications=@($apps); IisVirtualDirectories=@($vdirs); IisAuthentication=@($auth); IisUsage=@($usage); Unread=@($unread.Keys) }
 }
 
 # Pure: Files are @{LastWriteTime; Requests}. LastRequest = newest log that actually held requests.
@@ -249,6 +263,8 @@ function ConvertTo-DiscoveryDatasets {
     Add-DataSet -Context $Context -Name 'IisVirtualDirectories' -Description 'IIS virtual directories.'  -Rows (& $get 'IisVirtualDirectories') -Visibility 'Internal' -SourceModule 'IIS' | Out-Null
     Add-DataSet -Context $Context -Name 'IisAuthentication'     -Description 'Per-site authentication modes (anonymous/windows/basic/digest).' -Rows (& $get 'IisAuthentication') -Visibility 'Internal' -SourceModule 'IIS' | Out-Null
     Add-DataSet -Context $Context -Name 'IisUsage'              -Description 'Per-site request counts from existing W3C logs (counts and dates only).' -Rows (& $get 'IisUsage') -Visibility 'Internal' -SourceModule 'IIS' | Out-Null
+    # A list that could not be read leaves no dataset: an empty one means "looked, and found none".
+    foreach ($n in @($RawData['Unread'])) { if ($n -and @($Context.DataSets[$n].Rows).Count -eq 0) { $Context.DataSets.Remove($n) } }
 }
 
 function Get-DiscoveryFollowUpQuestions {

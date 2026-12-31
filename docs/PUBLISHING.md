@@ -56,6 +56,7 @@ design choices (mostly the intentional empty `catch` blocks of the fail-soft des
 .\tests\Invoke-AllChecks.ps1                                          # PowerShell 7
 powershell.exe -NoProfile -File .\tests\Invoke-AllChecks.ps1          # Windows PowerShell 5.1
 ```
+Both must exit 0. Exit code 1 is a failure; 2 means a layer did not run, which is not a pass.
 
 ### 8. Do a test install and a real scan **[Claude]**
 Build the package exactly as in [Part 3, step 14](#14-build-the-staging-folder), publish it to a

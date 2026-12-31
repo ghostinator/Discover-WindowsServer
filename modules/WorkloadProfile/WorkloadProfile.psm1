@@ -89,6 +89,9 @@ function Invoke-DiscoveryCollection {
     try { $funcs = @(Get-LikelyServerFunctions -Context $Context) } catch { }
     $getRows = { param($name) if ($Context.DataSets.Contains($name)) { @($Context.DataSets[$name].Rows) } else { @() } }
     $row = Get-WorkloadProfileRow -GetRows $getRows -ComputerName $Context.ComputerName -FreeMemoryGB $free -Functions $funcs
+    # A count of 0 is only true when the collector behind it ran to its end; otherwise it is unknown.
+    $notRun = @($Context.ExcludedModules) + @($Context.ModuleStatuses | Where-Object { $_.Outcome -ne 'Completed' -and $_.Status -ne 'NotApplicable' } | ForEach-Object { $_.ModuleName })
+    foreach ($p in @(@('UserShareCount','FileShares'), @('HostedVmCount','HyperV'), @('IisSiteCount','IIS'), @('SqlInstanceCount','SQL'))) { if ($notRun -contains $p[1]) { $row.($p[0]) = $null } }
     return ,@{ WorkloadProfile=@($row) }
 }
 

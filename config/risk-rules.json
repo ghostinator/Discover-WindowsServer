@@ -4,6 +4,7 @@
   "supportedConditionTypes": [
     "datasetNotEmpty",
     "datasetMissingOrEmpty",
+    "datasetEmpty",
     "datasetRowCountAtLeast",
     "anyRowFieldEquals",
     "anyRowFieldNotEquals",
@@ -13,7 +14,8 @@
   ],
   "conditionNotes": {
     "datasetNotEmpty": "Fires when the named dataset exists and has at least one row.",
-    "datasetMissingOrEmpty": "Fires when the named dataset is absent or has zero rows. Use for NotDetected-style findings.",
+    "datasetMissingOrEmpty": "Fires when the named dataset is absent or has zero rows, so also when nobody looked. Use for 'data unavailable' findings.",
+    "datasetEmpty": "Fires when the named dataset exists and has zero rows: the check ran and found none. Use for NotDetected-style findings.",
     "datasetRowCountAtLeast": "Fires when the dataset row count is >= 'count'.",
     "anyRowFieldEquals": "Fires when any row's 'field' equals 'value' (string/bool/number, case-insensitive for strings).",
     "anyRowFieldNotEquals": "Fires when any row's 'field' is present and does not equal 'value'.",
@@ -43,6 +45,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Is this Domain Controller being retained, migrated, or demoted, and are there other DCs providing redundancy?",
+      "clientSafe": true,
       "suggestedScopeLanguage": "> {Brand} assumes Active Directory changes (DC promotion/demotion, FSMO transfer, DNS) will be scheduled during an approved maintenance window with a documented rollback plan.",
       "likelyAffectedWBSAreas": [
         "Active Directory Migration",
@@ -77,6 +80,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Which FSMO roles does this server hold, and where will they be transferred?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "DomainContext",
       "projectTypeEmphasis": [
@@ -134,6 +138,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Do other servers provide DNS, and how are clients/forwarders configured to point at this server?",
+      "clientSafe": true,
       "sourceModule": "RolesFeatures",
       "sourceDataset": "RolesFeatures",
       "projectTypeEmphasis": [
@@ -190,6 +195,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Are DHCP scopes, reservations, and options documented, and is DHCP failover configured?",
+      "clientSafe": true,
       "sourceModule": "RolesFeatures",
       "sourceDataset": "RolesFeatures",
       "projectTypeEmphasis": [
@@ -218,6 +224,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Is this CA issuing certificates in production, and what is the CA migration/retirement plan?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Certificate/PKI validation"
       ],
@@ -241,6 +248,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Which Group Policies apply to this server, and could any affect application behavior after migration?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "AppliedGroupPolicy"
     },
@@ -644,6 +652,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Is each VM on this host inventoried and backed up, and what is the plan to migrate guest workloads?",
+      "clientSafe": true,
       "sourceModule": "HyperV",
       "sourceDataset": "HyperVVMs",
       "projectTypeEmphasis": [
@@ -695,6 +704,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "What roles does this cluster host, and how are quorum, witness, and shared storage configured?",
+      "clientSafe": true,
       "sourceModule": "Cluster",
       "sourceDataset": "ClusterDiscovery"
     },
@@ -841,6 +851,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Which devices or applications still require SMBv1, and can they be remediated before or during the project?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review"
       ],
@@ -868,6 +879,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Can Network Level Authentication be enabled for RDP on this server?",
+      "clientSafe": true,
       "complianceRelevance": [
         "External access validation",
         "Privileged access review"
@@ -927,6 +939,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "What endpoint protection is deployed on this server, since none was detected automatically?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Evidence collection consideration"
       ],
@@ -954,6 +967,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Should the local Administrators group membership be reviewed and reduced?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Local administrator review",
         "Privileged access review"
@@ -1027,7 +1041,7 @@
       "confidence": "NotDetected",
       "title": "No backup software/agent detected",
       "condition": {
-        "type": "datasetMissingOrEmpty",
+        "type": "datasetEmpty",
         "dataset": "BackupDiscovery"
       },
       "whyItMattersForScoping": "If no backup solution is detected, there may be no recovery point; this is a critical validation before any migration or decommission.",
@@ -1036,6 +1050,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "How is this server backed up, since no backup agent was detected, and when was recovery last tested?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Backup/recovery validation"
       ],
@@ -1179,6 +1194,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "How is RDS licensing configured, and are published apps, collections, and user profile disks documented?",
+      "clientSafe": true,
       "sourceModule": "RDS",
       "sourceDataset": "RdsDiscovery"
     },
@@ -1201,6 +1217,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Which devices authenticate via this NPS/RADIUS server, and how are shared secrets and certificates managed?",
+      "clientSafe": true,
       "complianceRelevance": [
         "External access validation"
       ],
@@ -1247,6 +1264,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Is high CPU usage typical for this server, and should target sizing account for it?",
+      "clientSafe": true,
       "sourceModule": "PerformanceSnapshot",
       "sourceDataset": "PerformanceSnapshot"
     },
@@ -1314,6 +1332,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Can the pending reboot be completed in a maintenance window before migration activities?",
+      "clientSafe": true,
       "sourceModule": "SystemInventory",
       "sourceDataset": "PendingReboot"
     },
@@ -1488,6 +1507,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Do any 32-bit applications require matching 32-bit drivers/DSNs on the target server?",
+      "clientSafe": true,
       "sourceModule": "Applications",
       "sourceDataset": "InstalledApplications"
     },
@@ -1535,6 +1555,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "What do the SQL Agent jobs do, and who validates them after migration?",
+      "clientSafe": true,
       "sourceModule": "SQL",
       "sourceDataset": "SqlAgentJobs"
     },
@@ -1888,6 +1909,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "How are DFS namespaces/replication configured, and how does that affect the file migration sequence?",
+      "clientSafe": true,
       "sourceModule": "FileShares",
       "sourceDataset": "DfsDiscovery"
     },
@@ -1910,6 +1932,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Which applications still require TLS 1.0, and can they be remediated?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review",
         "Encryption validation"
@@ -1938,6 +1961,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Is WinRM intentionally enabled and appropriately restricted?",
+      "clientSafe": true,
       "complianceRelevance": [
         "External access validation"
       ],
@@ -1965,6 +1989,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Why is UAC disabled, and can it be re-enabled?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Privileged access review"
       ],
@@ -1992,6 +2017,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "How are local administrator passwords managed, since LAPS was not detected?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Local administrator review"
       ],
@@ -2019,6 +2045,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Is encryption-at-rest required for this server's data, and how is it provided?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Encryption validation"
       ],
@@ -2047,6 +2074,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Which applications still require TLS 1.1, and can they be remediated?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review",
         "Encryption validation"
@@ -2075,6 +2103,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Is the built-in Guest account intentionally enabled here, and for what purpose?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Privileged access review"
       ],
@@ -2102,6 +2131,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Can SMB signing be required on this server without breaking older clients or appliances that connect to it?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review"
       ],
@@ -2129,6 +2159,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "What legacy client or application requires LM/NTLMv1, and can NTLM be restricted to NTLMv2-only instead?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review"
       ],
@@ -2231,6 +2262,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Can LDAPServerIntegrity be set to require signing on this DC without breaking an application that binds over unsigned LDAP?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review",
         "Encryption validation"
@@ -2259,6 +2291,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Can LdapEnforceChannelBinding be set on this DC without breaking an application that authenticates over LDAPS?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Insecure protocol review"
       ],
@@ -2290,6 +2323,35 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Is the self-signed certificate '{Subject}' in production use, and should it be replaced with a trusted certificate?",
+      "complianceRelevance": [
+        "Certificate/PKI validation"
+      ],
+      "sourceModule": "Certificates",
+      "sourceDataset": "Certificates"
+    },
+    {
+      "id": "RULE-CERT-004",
+      "enabled": true,
+      "category": "Certificates",
+      "severity": "Medium",
+      "confidence": "Confirmed",
+      "title": "Expired certificate present",
+      "condition": {
+        "type": "anyRowFieldEquals",
+        "dataset": "Certificates",
+        "field": "Expired",
+        "value": true
+      },
+      "emitPerRow": true,
+      "evidenceField": "Subject",
+      "evidenceTemplate": "Certificate '{Subject}' expired {NotAfter} (thumbprint {Thumbprint})",
+      "whyItMattersForScoping": "An expired certificate is either leftover, or something still uses it and its clients ignore the warning. Moving it unchanged carries that fault to the new server.",
+      "potentialProjectImpact": [
+        "Cutover Complexity",
+        "Security/Compliance"
+      ],
+      "suggestedValidationQuestion": "Is anything still using the expired certificates on this server, and should they be replaced or removed?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Certificate/PKI validation"
       ],
@@ -2419,6 +2481,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "What RDS CAL type is in use and where is the license server?",
+      "clientSafe": true,
       "sourceModule": "Licensing",
       "sourceDataset": "Licensing"
     },
@@ -2440,6 +2503,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Is high memory usage typical for this server, and should target sizing increase RAM?",
+      "clientSafe": true,
       "sourceModule": "PerformanceSnapshot",
       "sourceDataset": "PerformanceSnapshot"
     },
@@ -2463,6 +2527,7 @@
         "Downtime"
       ],
       "suggestedValidationQuestion": "When was this server last patched, which tool patches it, and what maintenance window is available to catch it up?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Unsupported OS/software risk"
       ],
@@ -2492,6 +2557,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Automatic updates are disabled by policy. What patches this server instead, and who approves the patches?",
+      "clientSafe": true,
       "complianceRelevance": [
         "Unsupported OS/software risk"
       ],
@@ -2520,6 +2586,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Why is the Windows Update service disabled, and can it be re-enabled during the project?",
+      "clientSafe": true,
       "sourceModule": "WindowsUpdate",
       "sourceDataset": "UpdatePosture",
       "projectTypeEmphasis": [
@@ -2544,6 +2611,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Patch history could not be read locally. Can the patching tool's own report for this server be provided?",
+      "clientSafe": true,
       "sourceModule": "WindowsUpdate",
       "sourceDataset": "UpdatePosture"
     },
@@ -2565,6 +2633,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Which clients are pointed at this WSUS server, and where will they get updates after the change?",
+      "clientSafe": true,
       "sourceModule": "WindowsUpdate",
       "sourceDataset": "WsusServerRole",
       "projectTypeEmphasis": [
@@ -2625,6 +2694,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Why is this server using its local clock rather than the domain time hierarchy, and can that be corrected before the project?",
+      "clientSafe": true,
       "sourceModule": "TimeSync",
       "sourceDataset": "TimeSync"
     },
@@ -2647,6 +2717,7 @@
         "Downtime"
       ],
       "suggestedValidationQuestion": "The clock on this server is significantly out. Can time synchronisation be corrected before any other work begins?",
+      "clientSafe": true,
       "sourceModule": "TimeSync",
       "sourceDataset": "TimeSync"
     },
@@ -2669,6 +2740,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Which systems take their time from this server, and where will they take it from afterwards?",
+      "clientSafe": true,
       "sourceModule": "TimeSync",
       "sourceDataset": "TimeSync",
       "projectTypeEmphasis": [
@@ -2743,6 +2815,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Does the roaming profile share referenced here survive the migration?",
+      "clientSafe": true,
       "sourceModule": "UserProfiles",
       "sourceDataset": "UserProfiles"
     },
@@ -2801,6 +2874,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Do the applications using each SQL version support being moved to a single, current version?",
+      "clientSafe": true,
       "sourceModule": "SQL",
       "sourceDataset": "SqlServerSummary",
       "riskCategory": "Database migration",
@@ -2831,6 +2905,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Which application owns each SQL instance, and does each vendor have its own migration procedure?",
+      "clientSafe": true,
       "sourceModule": "SQL",
       "sourceDataset": "SqlServerSummary",
       "riskCategory": "Database migration",
@@ -2936,6 +3011,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Does any SQL instance here write backups or read files on another server using its machine account?",
+      "clientSafe": true,
       "sourceModule": "SQL",
       "sourceDataset": "SqlServerSummary",
       "riskCategory": "Database migration"
@@ -3317,6 +3393,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Is this Exchange server still hosting mailboxes, managing hybrid recipients or relaying mail, and what is the agreed decommission sequence?",
+      "clientSafe": true,
       "suggestedScopeLanguage": "> {Brand} assumes Exchange will be removed by a supported uninstall only after mailbox, relay and hybrid dependencies are migrated and validated by the client.",
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "ExchangeServer",
@@ -3348,6 +3425,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Is the plan to move to Exchange Online or to Exchange Server Subscription Edition, and on what timeline?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "ExchangeServer",
       "riskCategory": "Unsupported software",
@@ -3375,6 +3453,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Is recipient management still done on-premises, and has the last-Exchange-server removal procedure been agreed?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "ExchangeServer",
       "riskCategory": "Exchange decommissioning",
@@ -3401,6 +3480,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Are the Exchange management tools on this server still used to manage recipients?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "ExchangeServer",
       "riskCategory": "Exchange decommissioning"
@@ -3449,6 +3529,7 @@
         "Security/Compliance"
       ],
       "suggestedValidationQuestion": "Which devices and applications are allowed to relay anonymously through this server, and who owns each one?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "ExchangeReceiveConnectors",
       "riskCategory": "SMTP relay",
@@ -3479,6 +3560,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "What device or application is behind each confirmed relay client, and how will it send mail after the change?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "SmtpRelayClients",
       "riskCategory": "SMTP relay",
@@ -3508,6 +3590,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "What is at each address that connected over SMTP without delivering mail, and should it be sending mail?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "SmtpRelayClients",
       "riskCategory": "SMTP relay"
@@ -3523,7 +3606,7 @@
         "type": "anyRowFieldMatches",
         "dataset": "SmtpRelayAssessment",
         "field": "Status",
-        "pattern": "^(Logs unavailable|Logs aged out|Permission failure|Protocol logging disabled on the relevant connector)$"
+        "pattern": "^(Logs unavailable|Logs aged out|Log evidence incomplete|Permission failure|Protocol logging disabled on the relevant connector)$"
       },
       "emitPerRow": true,
       "evidenceField": "Status",
@@ -3534,6 +3617,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Can protocol logging be enabled by the client for an observation window that covers month-end before decommission decisions are made?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "SmtpRelayAssessment",
       "riskCategory": "SMTP relay",
@@ -3563,6 +3647,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Does the evidence window cover the business's monthly and quarterly cycles?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "SmtpRelayAssessment",
       "riskCategory": "SMTP relay"
@@ -3588,6 +3673,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Which application on this server sends email, and will the mail relay it uses still exist after the change?",
+      "clientSafe": true,
       "sourceModule": "ExchangeSmtp",
       "sourceDataset": "SmtpConnections",
       "riskCategory": "SMTP relay"
@@ -3614,6 +3700,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Is there a staging-mode server, and when can sync be switched over?",
+      "clientSafe": true,
       "sourceModule": "AzureHybrid",
       "sourceDataset": "EntraConnectDetail",
       "riskCategory": "Entra Connect relocation",
@@ -3642,6 +3729,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Can an ADSyncAdmins member confirm staging mode on this server?",
+      "clientSafe": true,
       "sourceModule": "AzureHybrid",
       "sourceDataset": "EntraConnectDetail",
       "riskCategory": "Incomplete discovery"
@@ -3667,6 +3755,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Are the current sync errors known, and who will resolve them before the move?",
+      "clientSafe": true,
       "sourceModule": "AzureHybrid",
       "sourceDataset": "EntraConnectDetail",
       "riskCategory": "Entra Connect relocation"
@@ -3690,6 +3779,7 @@
         "Downtime"
       ],
       "suggestedValidationQuestion": "How many PTA agents exist for the tenant, and on which servers?",
+      "clientSafe": true,
       "sourceModule": "AzureHybrid",
       "sourceDataset": "EntraConnectDetail",
       "riskCategory": "Entra Connect relocation",
@@ -3981,6 +4071,7 @@
         "Architecture Decision"
       ],
       "suggestedValidationQuestion": "Which sync groups use this server, and is cloud tiering enabled?",
+      "clientSafe": true,
       "sourceModule": "FileShares",
       "sourceDataset": "AzureFileSync",
       "riskCategory": "File migration",
@@ -4013,6 +4104,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Do any copiers scan to email through this environment's relay, or to a folder on this server?",
+      "clientSafe": true,
       "sourceModule": "PrintServer",
       "sourceDataset": "PrintServerSummary",
       "riskCategory": "Printer migration"
@@ -4061,6 +4153,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Which printers are still used?",
+      "clientSafe": true,
       "sourceModule": "PrintServer",
       "sourceDataset": "PrintServerSummary",
       "riskCategory": "Incomplete discovery"
@@ -4110,6 +4203,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "How do RDS users print today - redirected local printers, server queues, or a print management tool?",
+      "clientSafe": true,
       "sourceModule": "PrintServer",
       "sourceDataset": "PrintServerSummary",
       "riskCategory": "Printer migration"
@@ -4134,6 +4228,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Can a second domain controller be added before any change to this server?",
+      "clientSafe": true,
       "suggestedScopeLanguage": "> {Brand} assumes an additional domain controller will be promoted and verified healthy before any change to the existing domain controller.",
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "DomainContext",
@@ -4164,6 +4259,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Which DC will receive the FSMO roles, and when?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "DomainContext",
       "riskCategory": "AD role migration",
@@ -4226,6 +4322,7 @@
         "Rollback Planning"
       ],
       "suggestedValidationQuestion": "Can replication be repaired before any DC change is scheduled?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "DomainContext",
       "riskCategory": "AD role migration"
@@ -4249,6 +4346,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Can SYSVOL be migrated to DFSR before new DCs are introduced?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "DomainContext",
       "riskCategory": "AD role migration",
@@ -4306,6 +4404,7 @@
         "Downtime"
       ],
       "suggestedValidationQuestion": "Where will DHCP live after the change, and is a failover partner planned?",
+      "clientSafe": true,
       "sourceModule": "DHCP",
       "sourceDataset": "DhcpServerSummary",
       "riskCategory": "DHCP cutover",
@@ -4332,6 +4431,7 @@
         "Cutover Complexity"
       ],
       "suggestedValidationQuestion": "Which partner server shares these scopes, and is it staying?",
+      "clientSafe": true,
       "sourceModule": "DHCP",
       "sourceDataset": "DhcpServerSummary",
       "riskCategory": "DHCP cutover"
@@ -4404,6 +4504,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Can the owners of the unattached disks confirm they are no longer needed?",
+      "clientSafe": true,
       "sourceModule": "HyperV",
       "sourceDataset": "HyperVUnattachedFiles",
       "riskCategory": "Hypervisor decommissioning",
@@ -4433,6 +4534,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Which virtual machines explain the difference between the RMM and hypervisor inventories?",
+      "clientSafe": true,
       "sourceModule": "HypervisorInventory",
       "sourceDataset": "HypervisorInventorySummary",
       "riskCategory": "Hypervisor decommissioning"
@@ -4562,6 +4664,7 @@
         "Client Coordination"
       ],
       "suggestedValidationQuestion": "Who maintains the Group Policy objects that point at this server, and when can they be updated to the new location?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "GpoServerReferences",
       "riskCategory": "Group Policy dependency",
@@ -4592,6 +4695,7 @@
         "Labor"
       ],
       "suggestedValidationQuestion": "Which account does the stored Group Policy password belong to, and can it be rotated and the setting removed?",
+      "clientSafe": true,
       "sourceModule": "ActiveDirectory",
       "sourceDataset": "GpoInventory",
       "riskCategory": "Group Policy dependency",

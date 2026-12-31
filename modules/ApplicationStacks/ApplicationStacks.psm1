@@ -120,10 +120,9 @@ function ConvertTo-DiscoveryDatasets {
 function Get-DiscoveryFollowUpQuestions {
     param([object]$Context)
     try {
-        if ($Context.DataSets.Contains('AppStackSummary')) {
-            foreach ($s in @($Context.DataSets['AppStackSummary'].Rows)) {
-                Add-FollowUpQuestion -Context $Context -Category 'Applications' -Module 'ApplicationStacks' -Audience 'Both' -Question ("{0} components were found on this server ({1}). Who supports it, which version is licensed, and has the vendor confirmed the server and client versions for the target environment?" -f $s.Stack, $s.HostRole) | Out-Null
-            }
+        # Fixed text: a client-facing question never carries a collected value (AppStackSummary has the names).
+        if ($Context.DataSets.Contains('AppStackSummary') -and @($Context.DataSets['AppStackSummary'].Rows).Count -gt 0) {
+            Add-FollowUpQuestion -Context $Context -Category 'Applications' -Module 'ApplicationStacks' -Audience 'Both' -Question 'Line-of-business application components were found on this server. For each one, who supports it, which version is licensed, and has the vendor confirmed the server and client versions for the target environment?' | Out-Null
         }
     } catch { }
 }

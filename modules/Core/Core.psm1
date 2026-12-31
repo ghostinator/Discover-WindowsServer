@@ -216,6 +216,7 @@ function New-DiscoveryContext {
         Unknowns            = [System.Collections.Generic.List[object]]::new()
         DependencyEdges     = [System.Collections.Generic.List[object]]::new()
         Logs                = [System.Collections.Generic.List[object]]::new()
+        OutputFailures      = [System.Collections.Generic.List[string]]::new()   # see Add-OutputFailure
         Counters            = [ordered]@{ Findings = 0; Errors = 0; Warnings = 0; Limitations = 0; Questions = 0 }
     }
     return $ctx
@@ -476,6 +477,24 @@ function Invoke-CommandLineSafe {
         if ($proc) { try { $proc.Dispose() } catch { } }
     }
     return $result
+}
+
+function Get-AuditSubcategoryState {
+    <#
+        Does an audit subcategory record success and failure events? Takes the GUID because the
+        names are localized. The setting text is localized too, so any value but the four known
+        ones comes back as $null (unknown), never as "off".
+    #>
+    param([Parameter(Mandatory)][string]$SubcategoryGuid)
+    $known = @{ 'Success and Failure'=@($true,$true); 'Success'=@($true,$false); 'Failure'=@($false,$true); 'No Auditing'=@($false,$false) }
+    $state = $null
+    $r = Invoke-CommandLineSafe -FilePath 'auditpol.exe' -Arguments @('/get', ('/subcategory:"{0}"' -f $SubcategoryGuid), '/r') -TimeoutSeconds 30
+    if ($r.Succeeded) {
+        $row = $r.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | ConvertFrom-Csv | Select-Object -First 1
+        if ($row) { $state = $known[([string]$row.'Inclusion Setting').Trim()] }
+    }
+    if (-not $state) { $state = @($null, $null) }
+    return [pscustomobject]@{ Success=$state[0]; Failure=$state[1] }
 }
 
 #endregion
@@ -830,6 +849,9 @@ function New-DiscoveryFinding {
         # Whether Title + WhyItMattersForScoping may appear in a client deliverable. Evidence never
         # does, whatever this says.
         [bool]$ClientSafe = $true,
+        # Whether SuggestedValidationQuestion may be put to a client. Default-deny and separate from
+        # ClientSafe: a question can carry row values, so its author has to say it does not.
+        [bool]$QuestionClientSafe = $false,
         [string]$SourceServer = $env:COMPUTERNAME
     )
     return [pscustomobject]@{
@@ -858,6 +880,7 @@ function New-DiscoveryFinding {
         SourceDataset               = $SourceDataset
         RiskCategory                = $RiskCategory
         ClientSafe                  = $ClientSafe
+        QuestionClientSafe          = $QuestionClientSafe
         SourceServer                = $SourceServer
     }
 }
@@ -888,7 +911,8 @@ function New-FollowUpQuestion {
         [string]$Category = 'General',
         [string]$Module = '',
         [string]$RelatedFinding = '',
-        [ValidateSet('Internal','ClientSafe','Both')][string]$Audience = 'Both'
+        # Default-deny: a question reaches a client only when its caller says so.
+        [ValidateSet('Internal','ClientSafe','Both')][string]$Audience = 'Internal'
     )
     return [pscustomobject]@{
         Category       = $Category
@@ -926,6 +950,29 @@ function New-DependencyEdge {
 }
 
 #endregion
+
+function Get-ClientReference {
+    <#
+        Names this run in client-facing files. The server's own name is a collected hostname, so
+        those files carry the first block of the RunId instead; evidence\collection-metadata.json
+        holds the full RunId next to the server name.
+    #>
+    [CmdletBinding()] param([Parameter(Mandatory)][object]$Context)
+    return ([string]$Context.RunId -split '-')[0]
+}
+
+function Get-IncompleteNote {
+    <#
+        One sentence for the client when this run cannot give the whole picture: a check or an output
+        failed, or a check was left out. '' otherwise. Without it, whatever is missing reads as clean.
+        A Fast scan never includes ConfigDependencyScan, and the reports already say it was a fast scan.
+    #>
+    [CmdletBinding()] param([Parameter(Mandatory)][object]$Context)
+    $notRun = @($Context.ExcludedModules | Where-Object { $_ -and ($_ -ne 'ConfigDependencyScan' -or $Context.Mode -ne 'Fast') }) +
+        @($Context.ModuleStatuses | Where-Object { $_.Outcome -ne 'Completed' -and $_.Status -ne 'NotApplicable' })
+    if ($notRun.Count -or $Context.OutputFailures.Count) { return 'Not every check ran and completed, so something may be missing here. Ask us which ones.' }
+    return ''
+}
 
 #region Context mutators (Add-*) ----------------------------------------------
 
@@ -986,7 +1033,8 @@ function Add-Finding {
         [string]$SourceModule = '',
         [string]$SourceDataset = '',
         [string]$RiskCategory = '',
-        [bool]$ClientSafe = $true
+        [bool]$ClientSafe = $true,
+        [bool]$QuestionClientSafe = $false
     )
     $Context.Counters.Findings++
     $id = "FIND-{0:D4}" -f $Context.Counters.Findings
@@ -996,7 +1044,7 @@ function Add-Finding {
         -SuggestedScopeLanguage $SuggestedScopeLanguage -LikelyAffectedWBSAreas $LikelyAffectedWBSAreas `
         -ComplianceRelevance $ComplianceRelevance -Subject $Subject -IsEmphasized $IsEmphasized -EmphasisReason $EmphasisReason `
         -SourceModule $SourceModule -SourceDataset $SourceDataset -RiskCategory $RiskCategory -ClientSafe $ClientSafe `
-        -SourceServer ([string]$Context.ComputerName)
+        -QuestionClientSafe $QuestionClientSafe -SourceServer ([string]$Context.ComputerName)
     $Context.Findings.Add($finding)
     return $finding
 }
@@ -1043,7 +1091,7 @@ function Add-FollowUpQuestion {
         [string]$Category = 'General',
         [string]$Module = '',
         [string]$RelatedFinding = '',
-        [ValidateSet('Internal','ClientSafe','Both')][string]$Audience = 'Both'
+        [ValidateSet('Internal','ClientSafe','Both')][string]$Audience = 'Internal'
     )
     $Context.Counters.Questions++
     $q = New-FollowUpQuestion -Question $Question -Category $Category -Module $Module -RelatedFinding $RelatedFinding -Audience $Audience
@@ -1084,6 +1132,25 @@ function Add-DependencyEdge {
         -ProjectImpact $ProjectImpact -ValidationQuestion $ValidationQuestion
     $Context.DependencyEdges.Add($edge)
     return $edge
+}
+
+function Add-OutputFailure {
+    <#
+        Records that part of this run's results could not be produced. Everything else is still
+        written, but the run is not a success: the reports list it as a limitation, status.json
+        names it, and Discover-WindowsServer.ps1 ends with exit code 2.
+        -Message reaches the reports, so keep collected values out of it; details go in -Exception.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Context,
+        [Parameter(Mandatory)][string]$Message,
+        [string]$Module = 'Engine',
+        [object]$Exception
+    )
+    $Context.OutputFailures.Add($Message)
+    Add-Limitation -Context $Context -Module $Module -Message $Message -Impact 'Output incomplete' | Out-Null
+    Write-Log -Level ERROR -Message $Message -Module $Module -Exception $Exception -Context $Context
 }
 
 function Add-ModuleStatus {
@@ -1136,7 +1203,7 @@ function Update-StatusFile {
         StartTime=$Context.StartTime.ToString('o'); UpdatedTime=(Get-Date).ToString('o')
         FindingCount=$Context.Findings.Count; ErrorCount=$Context.Counters.Errors
         WarningCount=$Context.Counters.Warnings; LimitationCount=$Context.Limitations.Count
-        DatasetCount=$Context.DataSets.Count
+        DatasetCount=$Context.DataSets.Count; OutputFailures=@($Context.OutputFailures)
     }
     $progress = [ordered]@{
         Phase=$Phase; CurrentModule=$CurrentModule; CompletedModules=$CompletedModules
@@ -1158,8 +1225,8 @@ Export-ModuleMember -Function `
     'Import-DiscoveryConfig','Get-DiscoveryConfigBundle','Get-DiscoveryBrandingDirectory','Merge-LocalBranding','Get-DiscoveryBranding','Get-DiscoveryLogoDataUri','New-DiscoveryContext', `
     'Ensure-Directory','ConvertTo-SafeFileName','Test-IsAdministrator','Test-IsSystem', `
     'Get-CommandAvailable','Get-ModuleAvailable','Get-RegistryValueSafe','Test-RegistryPathSafe', `
-    'Invoke-CimSafe','Invoke-CommandLineSafe','Invoke-WindowsPowerShellJson','Test-WindowsPowerShellModule','Convert-BytesToGB','Convert-BytesToMB','Normalize-DateTime', `
+    'Invoke-CimSafe','Invoke-CommandLineSafe','Get-AuditSubcategoryState','Invoke-WindowsPowerShellJson','Test-WindowsPowerShellModule','Convert-BytesToGB','Convert-BytesToMB','Normalize-DateTime', `
     'Test-SensitiveKeyLabel','Redact-SensitiveValue','ConvertTo-OdbcDsnRecord','Set-OdbcCrossChecks','Write-Log','Write-SectionStatus', `
-    'New-DiscoveryDataset','New-DiscoveryFinding','New-ScopingRisk','New-FollowUpQuestion','New-DependencyEdge', `
-    'Add-DataSet','Add-Finding','Add-Limitation','Add-Unknown','Add-FollowUpQuestion','Add-ScopeLanguage', `
+    'New-DiscoveryDataset','New-DiscoveryFinding','New-ScopingRisk','New-FollowUpQuestion','New-DependencyEdge','Get-ClientReference','Get-IncompleteNote', `
+    'Add-DataSet','Add-Finding','Add-Limitation','Add-OutputFailure','Add-Unknown','Add-FollowUpQuestion','Add-ScopeLanguage', `
     'Add-DependencyEdge','Add-ModuleStatus','Update-StatusFile'

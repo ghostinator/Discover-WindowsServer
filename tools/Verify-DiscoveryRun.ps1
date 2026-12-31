@@ -131,6 +131,14 @@ function Get-ShortId {
     return ('h' + (($b[0..3] | ForEach-Object { $_.ToString('x2') }) -join ''))
 }
 
+function Get-RunLabel {
+    <# A run folder is named after the computer, or whatever the operator renamed it to. Shown only
+       with -IncludeHostName; otherwise the runs are numbered in -Path order. #>
+    param([string]$Run)
+    if ($IncludeHostName) { return (Split-Path $Run -Leaf) }
+    return ('run {0}' -f ([array]::IndexOf($runs, $Run) + 1))
+}
+
 function Read-Json {
     param([string]$File)
     if (-not (Test-Path -LiteralPath $File)) { return $null }
@@ -203,11 +211,11 @@ $meta = @{}
 foreach ($run in $runs) {
     $metaFile = Resolve-RunFile -Run $run -Candidates @('evidence\collection-metadata.json','collection-metadata.json')
     $m = if ($metaFile) { Read-Json $metaFile } else { $null }
-    if (-not $m -or $m -eq 'ERR') { Verdict "metadata for $(Split-Path $run -Leaf)" 'FAIL' 'collection-metadata.json missing or unparseable'; continue }
+    if (-not $m -or $m -eq 'ERR') { Verdict "metadata for $(Get-RunLabel $run)" 'FAIL' 'collection-metadata.json missing or unparseable'; continue }
     $meta[$run] = $m
     $hostLabel = if ($IncludeHostName) { [string]$m.ComputerName } else { Get-ShortId ([string]$m.ComputerName) }
     W ''
-    W ("  run        : {0}" -f (Split-Path $run -Leaf))
+    W ("  run        : {0}" -f (Get-RunLabel $run))
     W ("  host       : {0}   (product type / SKU is shown below)" -f $hostLabel)
     W ("  mode       : {0}    projectType: {1}    complianceLens: {2}" -f $m.Mode, $m.ProjectType, $m.ComplianceLens)
     W ("  elevated   : {0}    psVersion: {1}    duration: {2}s" -f $m.IsAdmin, $m.PowerShellVersion, $m.DurationSeconds)
@@ -242,7 +250,7 @@ if (Test-Path -LiteralPath $outCfgPath) {
 
 foreach ($run in $runs) {
     W ''
-    W ("  -- {0}" -f (Split-Path $run -Leaf))
+    W ("  -- {0}" -f (Get-RunLabel $run))
 
     if ($required.Count -gt 0) {
         $miss = @(); $zero = @()
@@ -286,7 +294,7 @@ foreach ($run in $runs) {
             $x.Load($wb)
             $sheets = $x.GetElementsByTagName('Worksheet').Count
             Verdict 'workbook.xml well-formed' 'PASS' ("{0} worksheets, {1:N1} MB" -f $sheets, ((Get-Item $wb).Length / 1MB))
-        } catch { Verdict 'workbook.xml well-formed' 'FAIL' $_.Exception.Message }
+        } catch { Verdict 'workbook.xml well-formed' 'FAIL' 'does not parse as XML' }   # the message can quote the path or a cell
     }
 
     $html = Resolve-RunFile -Run $run -Candidates @('reports\internal-engineering-report.html','internal-report.html')
@@ -647,10 +655,26 @@ if ($survivors.Count -eq 0) {
 
 # ===========================================================================
 Section '7. LIMITATIONS REPORTED BY THE RUN'
-W '  (toolkit-authored messages. Review before sharing in case a path was interpolated.)'
+W '  (a message is shown only when its exact wording is in the toolkit source, so it cannot'
+W '   carry a collected value. The rest are counted.)'
 W ''
-if ($lim) { foreach ($l in ($lim -split "`r?`n")) { if ($l.Trim()) { W ('    ' + $l.Trim()) } } }
-else { W '    (none)' }
+$limRows = Get-DataSetRows -Run $primary -Name 'Limitations'
+# An empty dataset and a missing file both come back as nothing, so look for the file itself.
+if ("$limRows" -eq 'ERR' -or -not (Test-Path -LiteralPath (Join-Path (Resolve-RunDir -Run $primary -Logical 'json') 'Limitations.json'))) {
+    Verdict 'limitations' 'FAIL' 'the Limitations dataset is missing or unreadable'
+} else {
+    $repo = Split-Path $PSScriptRoot -Parent
+    $toolkitSource = (@(Get-ChildItem -Path $repo -Filter 'Discover-WindowsServer.ps*1' -File) + @(Get-ChildItem -Path (Join-Path $repo 'modules') -Filter '*.psm1' -Recurse -File) |
+        ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 }) -join "`n"
+    $toolkitSource = $toolkitSource.Replace("''", "'")
+    $withheld = 0
+    foreach ($l in $limRows) {
+        $line = [string]$l.Message
+        if ($line -and $toolkitSource.Contains($line)) { W ('    [{0}] {1}' -f $l.Module, $line) } else { $withheld++ }
+    }
+    if (-not $limRows) { W '    (none)' }
+    if ($withheld) { W ('    {0} more hold details from the server and are not shown. Read evidence\logs\limitations.txt in the run folder.' -f $withheld) }
+}
 
 # ===========================================================================
 Section 'END'

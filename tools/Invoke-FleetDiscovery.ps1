@@ -22,15 +22,17 @@
     OPT-IN WINRM BOOTSTRAP (-EnableWinRmIfUnreachable, off by default): WinRM can't turn itself
     on remotely - if a target has no listener, there's no remoting channel to run
     Enable-PSRemoting through in the first place. When this switch is on, an unreachable target
-    is instead bootstrapped over WMI/DCOM (port 135 + dynamic RPC, not 5985 - see
-    Invoke-RemoteProcessViaDcom), which is enabled by default on stock Windows. Worth knowing
-    plainly: remotely creating a process via WMI is also a well-known lateral-movement technique
-    (MITRE ATT&CK T1047) that EDR/SIEM tooling commonly watches for - harmless in your own lab,
-    but on a real client engagement this is worth a heads-up in the scoping conversation, not a
-    surprise on their security team's dashboard. WinRM is reverted (disabled, service stopped,
-    firewall rule closed) immediately after that target's results are pulled back - never left
-    enabled longer than that one target's own run, and never touched at all on a target that was
-    already reachable to begin with.
+    is instead bootstrapped over WMI/DCOM (port 135 + dynamic RPC, not 5985), which is enabled by
+    default on stock Windows. Worth knowing plainly: changing services and creating processes over
+    WMI is also a well-known lateral-movement technique (MITRE ATT&CK T1047) that EDR/SIEM tooling
+    commonly watches for - harmless in your own lab, but on a real client engagement this is worth
+    a heads-up in the scoping conversation, not a surprise on their security team's dashboard.
+      - Only what is missing is changed: the service's start mode, the service, the default HTTP
+        listener, the built-in firewall rule (WINRM-HTTP-In-TCP). Each change is recorded.
+      - Exactly those changes are put back, and checked on the target, right after its results are
+        pulled back. If that fails the target is reported as 'Partial', never as 'Succeeded'.
+      - Nothing is changed on a target that answers on 5985 or 5986, that has an HTTPS or
+        non-default listener, or whose WinRM is managed by Group Policy.
 
     TWO WAYS THIS FILE IS USED:
       1. Dot-sourced, for the pure discovery functions (Get-AdServerCandidate,
@@ -235,7 +237,7 @@ function Invoke-SubnetWinRmScan {
         # array") before this function body ever runs - which would defeat the empty-list guard
         # below. Defaulting to @() keeps "nothing to scan" a normal, non-throwing case.
         [string[]]$HostList = @(),
-        [int]$Port = 5985,
+        [int[]]$Port = @(5985, 5986),   # HTTP and HTTPS: one of them answering is enough
         [int]$MaxConcurrency = 32,
         [int]$TimeoutMs = 400
     )
@@ -251,7 +253,9 @@ function Invoke-SubnetWinRmScan {
             $ps.RunspacePool = $pool
             [void]$ps.AddScript({
                 param($ComputerName, $Port, $TimeoutMs)
-                [pscustomobject]@{ ComputerName = $ComputerName; Reachable = (Test-WinRmPort -ComputerName $ComputerName -Port $Port -TimeoutMs $TimeoutMs) }
+                $reachable = $false
+                foreach ($one in $Port) { if (Test-WinRmPort -ComputerName $ComputerName -Port $one -TimeoutMs $TimeoutMs) { $reachable = $true; break } }
+                [pscustomobject]@{ ComputerName = $ComputerName; Reachable = $reachable }
             }).AddArgument($h).AddArgument($Port).AddArgument($TimeoutMs)
             [pscustomobject]@{ PowerShell = $ps; Handle = $ps.BeginInvoke() }
         }
@@ -303,10 +307,10 @@ function Get-FleetTargetPowerShellInfo {
             $ps = [powershell]::Create()
             $ps.RunspacePool = $pool
             [void]$ps.AddScript({
-                param($ComputerName, [pscredential]$Credential, $TimeoutSeconds)
+                param($ComputerName, [pscredential]$Credential, $TimeoutSeconds, [bool]$UseSsl)
                 try {
                     $opt = New-PSSessionOption -OpenTimeout ($TimeoutSeconds * 1000)
-                    $session = New-PSSession -ComputerName $ComputerName -Credential $Credential -Authentication Kerberos -SessionOption $opt -ErrorAction Stop
+                    $session = New-PSSession -ComputerName $ComputerName -Credential $Credential -Authentication Kerberos -SessionOption $opt -UseSSL:$UseSsl -ErrorAction Stop
                     try {
                         $info = Invoke-Command -Session $session -ScriptBlock {
                             $pwshPath = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
@@ -330,7 +334,7 @@ function Get-FleetTargetPowerShellInfo {
                     # picker can tell "confirmed incompatible" apart from "couldn't tell."
                     [pscustomobject]@{ ComputerName = $ComputerName; WindowsPowerShellVersion = ''; Pwsh7Present = $false; EngineCompatible = $null; ProbeError = $_.Exception.Message }
                 }
-            }).AddArgument($h).AddArgument($Credential).AddArgument($TimeoutSeconds)
+            }).AddArgument($h).AddArgument($Credential).AddArgument($TimeoutSeconds).AddArgument((-not (Test-WinRmPort -ComputerName $h) -and (Test-WinRmPort -ComputerName $h -Port 5986)))
             [pscustomobject]@{ PowerShell = $ps; Handle = $ps.BeginInvoke() }
         }
         $results = foreach ($j in $jobs) {
@@ -389,65 +393,149 @@ function Merge-DiscoveryCandidate {
 # harmless for your own lab, but on a real client engagement this is the kind of thing worth a
 # heads-up in the scoping conversation, not a surprise on their security team's dashboard.
 
-function Invoke-RemoteProcessViaDcom {
+function Get-RunProblem {
     <#
-        Fire-and-forget remote process creation over WMI/DCOM. Win32_Process.Create is
-        inherently async - it returns as soon as the process is launched, not when it finishes -
-        so the caller has to observe completion some other way (see Wait-ForWinRmPort below).
+        What is wrong with a finished run folder, from the engine's own status.json: '' when the
+        engine got to its end and wrote everything. The GUI uses this for a single server too.
+    #>
+    param([Parameter(Mandatory)][string]$RunFolder)
+    $s = try { Get-Content -LiteralPath (Join-Path $RunFolder 'evidence\status\status.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null }
+    if ($s.Phase -ne 'Complete') { return 'The scan stopped before it finished, so its results are incomplete.' }
+    $missing = @($s.OutputFailures | Where-Object { $_ })
+    if ($missing.Count) { return "Part of the output could not be produced: $($missing -join ' ')" }
+    return ''
+}
+
+function New-DcomCimSession {
+    <#
+        A CIM session over DCOM. New-CimSession defaults to WSMan, which is exactly the channel that
+        isn't available yet on a target this is used for. -Credential is optional for the same reason
+        it is on Invoke-RemoteDiscoveryRun (see this file's header).
+    #>
+    param([Parameter(Mandatory)][string]$ComputerName, [pscredential]$Credential)
+    $sessionArgs = @{ ComputerName = $ComputerName; SessionOption = (New-CimSessionOption -Protocol Dcom); ErrorAction = 'Stop' }
+    if ($Credential) { $sessionArgs['Credential'] = $Credential }
+    New-CimSession @sessionArgs
+}
+
+function Get-RemoteWinRmState {
+    <#
+        Read-only: how WinRM is set up on a target right now. Throws when any part cannot be read,
+        because a setup that is not fully known cannot be put back afterwards.
+    #>
+    param([Parameter(Mandatory)]$CimSession)
+    $svc = Get-CimInstance -CimSession $CimSession -ClassName Win32_Service -Filter "Name='WinRM'" -ErrorAction Stop
+    if (-not $svc) { throw 'the WinRM service could not be read' }
+    $registry = {
+        param([string]$Method, [string]$Key, [hashtable]$More = @{})
+        $r = Invoke-CimMethod -CimSession $CimSession -Namespace 'root/default' -ClassName StdRegProv -MethodName $Method -Arguments (@{ hDefKey = [uint32]2147483650; sSubKeyName = $Key } + $More) -ErrorAction Stop
+        if ($r.ReturnValue -notin 0, 2) { throw "reading $Key returned code $($r.ReturnValue)" }   # 2: no such key
+        $r
+    }
+    $listenerKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener'
+    $rule = @(Get-NetFirewallRule -CimSession $CimSession -Name 'WINRM-HTTP-In-TCP*' -ErrorAction Stop | Where-Object { $_.Name -eq 'WINRM-HTTP-In-TCP' })
+    [pscustomobject]@{
+        StartMode     = [string]$svc.StartMode
+        State         = [string]$svc.State
+        Listeners     = @(foreach ($name in (& $registry 'EnumKey' $listenerKey).sNames) { '{0}:{1}' -f $name, (& $registry 'GetDWORDValue' "$listenerKey\$name" @{ sValueName = 'Port' }).uValue })
+        FirewallRule  = $(if ($rule.Count) { [string]$rule[0].Enabled } else { '' })
+        PolicyManaged = [bool]@((& $registry 'EnumValues' 'SOFTWARE\Policies\Microsoft\Windows\WinRM\Service').sNames | Where-Object { $_ }).Count
+    }
+}
+
+function Get-WinRmChangePlan {
+    <#
+        Pure: which parts of Get-RemoteWinRmState have to change before the target answers on the
+        standard HTTP port. Throws, so that nothing is changed, when the target has WinRM settings of
+        its own: an HTTPS or non-default listener, or Group Policy.
+    #>
+    param([Parameter(Mandatory)]$State)
+    $own = @($State.Listeners | Where-Object { $_ -ne '*+HTTP:5985' })
+    if ($own.Count) { throw "this server has WinRM listeners of its own ($($own -join ', ')), which were left as they are" }
+    if ($State.PolicyManaged) { throw 'WinRM on this server is managed by Group Policy, which was left as it is' }
+    if ($State.State -notin 'Running', 'Stopped') { throw "the WinRM service is in state '$($State.State)'" }
+    $plan = @(
+        if ($State.StartMode -eq 'Disabled') { 'StartMode' }
+        if ($State.State -eq 'Stopped') { 'State' }
+        if (@($State.Listeners).Count -eq 0) { 'Listeners' }
+        if ($State.FirewallRule -eq 'False') { 'FirewallRule' }
+    )
+    if ($plan.Count -eq 0) { throw 'WinRM is already set up on this server, so something on the network blocks port 5985' }
+    return $plan
+}
+
+function Set-RemoteWinRmPart {
+    <#
+        Changes one part of a target's WinRM setup, or with -Undo puts it back, and waits until the
+        target itself shows the result. Throws when it does not.
     #>
     param(
-        [Parameter(Mandatory)][string]$ComputerName,
-        [pscredential]$Credential,
-        [Parameter(Mandatory)][string]$CommandLine
+        [Parameter(Mandatory)]$CimSession,
+        [Parameter(Mandatory)][ValidateSet('StartMode', 'State', 'Listeners', 'FirewallRule')][string]$Part,
+        [switch]$Undo,
+        [int]$TimeoutSeconds = 30
     )
-    $cimSession = $null
-    try {
-        # -Protocol Dcom is the whole point here - New-CimSession defaults to WSMan, which is
-        # exactly the channel that isn't available yet on a target this is being used for.
-        # -Credential stays optional for the same reason it's optional on Invoke-RemoteDiscoveryRun
-        # (see this file's header): the calling process is normally already running as the
-        # domain admin via Start-Process -Credential, so DCOM's own ambient identity is enough.
-        $option = New-CimSessionOption -Protocol Dcom
-        $sessionArgs = @{ ComputerName = $ComputerName; SessionOption = $option; ErrorAction = 'Stop' }
-        if ($Credential) { $sessionArgs['Credential'] = $Credential }
-        $cimSession = New-CimSession @sessionArgs
-        $result = Invoke-CimMethod -CimSession $cimSession -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $CommandLine } -ErrorAction Stop
-        if ($result.ReturnValue -ne 0) {
-            throw "Win32_Process.Create on $ComputerName returned code $($result.ReturnValue) (nonzero = failure - see Win32_Process.Create's documented return codes)."
+    # The part afterwards: changed, put back. Get-WinRmChangePlan only lists parts that start out as the second value.
+    $want = @{ StartMode = 'Manual', 'Disabled'; State = 'Running', 'Stopped'; Listeners = '*+HTTP:5985', ''; FirewallRule = 'True', 'False' }[$Part][[int][bool]$Undo]
+    $call = {
+        param([hashtable]$Target, [string]$Method, [hashtable]$Arguments = @{})
+        $r = Invoke-CimMethod -CimSession $CimSession @Target -MethodName $Method -Arguments $Arguments -ErrorAction Stop
+        if ($r.ReturnValue -ne 0) { throw "$Method returned code $($r.ReturnValue)" }
+    }
+    $service = @{ Query = "SELECT * FROM Win32_Service WHERE Name='WinRM'" }
+    $sent = $false
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ([string](Get-RemoteWinRmState -CimSession $CimSession).$Part -ne $want) {
+        if (-not $sent) {
+            switch ($Part) {
+                'StartMode'    { & $call $service 'ChangeStartMode' @{ StartMode = $want } }
+                'State'        { & $call $service $(if ($Undo) { 'StopService' } else { 'StartService' }) }
+                'Listeners'    { & $call @{ ClassName = 'Win32_Process' } 'Create' @{ CommandLine = 'cmd.exe /c winrm {0} winrm/config/Listener?Address=*+Transport=HTTP' -f $(if ($Undo) { 'delete' } else { 'create' }) } }
+                'FirewallRule' { Set-NetFirewallRule -CimSession $CimSession -Name 'WINRM-HTTP-In-TCP' -Enabled $want -ErrorAction Stop }
+            }
+            $sent = $true
         }
-    } finally {
-        if ($cimSession) { Remove-CimSession -CimSession $cimSession -ErrorAction SilentlyContinue }
+        elseif ((Get-Date) -ge $deadline) { throw "it did not become '$want' within $TimeoutSeconds seconds" }
+        else { Start-Sleep -Seconds 2 }
     }
 }
 
 function Enable-RemoteWinRm {
-    <# Bootstraps WinRM on a target with none reachable yet. Never call this on a target that's already reachable. #>
-    param([Parameter(Mandatory)][string]$ComputerName, [pscredential]$Credential)
-    Invoke-RemoteProcessViaDcom -ComputerName $ComputerName -Credential $Credential `
-        -CommandLine 'powershell.exe -NoProfile -Command "Enable-PSRemoting -Force -SkipNetworkProfileCheck"'
+    <#
+        Makes an unreachable target answer on the standard WinRM HTTP port, changing only the parts
+        that are missing. Adds each part to -Changed, which Disable-RemoteWinRm needs to put exactly
+        those back. Deliberately not Enable-PSRemoting: that also rewrites session permissions and
+        opens a second firewall rule, neither of which can be put back reliably.
+    #>
+    param([Parameter(Mandatory)][string]$ComputerName, [pscredential]$Credential, [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Changed)
+    $cim = New-DcomCimSession -ComputerName $ComputerName -Credential $Credential
+    try {
+        foreach ($part in (Get-WinRmChangePlan -State (Get-RemoteWinRmState -CimSession $cim))) {
+            $Changed.Add($part)   # before the attempt: a change that fails half-way has to be put back too
+            try { Set-RemoteWinRmPart -CimSession $cim -Part $part } catch { throw "changing ${part}: $($_.Exception.Message)" }
+        }
+    } finally { Remove-CimSession -CimSession $cim -ErrorAction SilentlyContinue }
 }
 
 function Disable-RemoteWinRm {
     <#
-        Reverts Enable-RemoteWinRm - only ever called on a target THIS tool just turned on, never
-        one that already had WinRM running before the run started. Goes a step further than a
-        bare Disable-PSRemoting: Microsoft's own docs note Disable-PSRemoting does not remove the
-        firewall exception Enable-PSRemoting added, so a bare disable would leave the inbound
-        port open even with the listener gone. This also stops+disables the service and closes
-        the firewall rule, closer to "as it was before" than the cmdlet name alone implies.
+        Puts back exactly the parts Enable-RemoteWinRm changed, last one first, and checks each on the
+        target. Throws when any of them is not confirmed to be back. Touches nothing else.
     #>
-    param([Parameter(Mandatory)][string]$ComputerName, [pscredential]$Credential)
-    $cmd = 'powershell.exe -NoProfile -Command "Disable-PSRemoting -Force; ' +
-        'Stop-Service WinRM -Force -ErrorAction SilentlyContinue; ' +
-        'Set-Service WinRM -StartupType Disabled -ErrorAction SilentlyContinue; ' +
-        'Disable-NetFirewallRule -Name WINRM-HTTP-In-TCP -ErrorAction SilentlyContinue"'
-    Invoke-RemoteProcessViaDcom -ComputerName $ComputerName -Credential $Credential -CommandLine $cmd
+    param([Parameter(Mandatory)][string]$ComputerName, [pscredential]$Credential, [string[]]$Changed = @())
+    $failed = @()
+    $cim = New-DcomCimSession -ComputerName $ComputerName -Credential $Credential
+    try {
+        for ($i = $Changed.Count - 1; $i -ge 0; $i--) {
+            try { Set-RemoteWinRmPart -CimSession $cim -Part $Changed[$i] -Undo } catch { $failed += "$($Changed[$i]): $($_.Exception.Message)" }
+        }
+    } finally { Remove-CimSession -CimSession $cim -ErrorAction SilentlyContinue }
+    if ($failed.Count) { throw ($failed -join '; ') }
 }
-
 function Wait-ForWinRmPort {
     <#
         Polls until the target actually answers a WS-Man identify call - not just until its TCP
-        port accepts a connection - since Win32_Process.Create doesn't wait for Enable-PSRemoting
+        port accepts a connection - since starting the service doesn't wait for WS-Man to be ready
         to finish. Test-WSMan (not Test-WinRmPort) deliberately: tested live, the TCP port can
         start accepting connections before the WS-Man/authentication stack is actually ready to
         service a real session request, right after Enable-PSRemoting just registered a new
@@ -511,42 +599,28 @@ function Invoke-RemoteDiscoveryRun {
     $startTime = Get-Date
     $result = [ordered]@{
         ComputerName = $ComputerName; Status = 'Failed'; LocalResultPath = $null
-        ErrorMessage = ''; StartTime = $startTime; EndTime = $null; WinRmEnabledByThisTool = $false
+        ErrorMessage = ''; StartTime = $startTime; EndTime = $null; WinRmEnabledByThisTool = $false; WinRmChanges = ''
     }
 
-    $weEnabledWinRm = $false
+    $winRmChanged = [System.Collections.Generic.List[string]]::new()   # the parts of the target's WinRM setup this run changed
+    $useSsl = $false; $bootstrap = $false
     if (-not (Test-WinRmPort -ComputerName $ComputerName)) {
-        if (-not $EnableWinRmIfUnreachable) {
-            $result.Status = 'Unreachable'
-            $result.ErrorMessage = 'WinRM port 5985 did not respond.'
+        # HTTPS only: connect over it (with its normal certificate checks) and leave it as it is.
+        $useSsl = Test-WinRmPort -ComputerName $ComputerName -Port 5986
+        $bootstrap = -not $useSsl
+        if ($bootstrap) { $result.Status = 'Unreachable' }
+        if ($bootstrap -and -not $EnableWinRmIfUnreachable) {
+            $result.ErrorMessage = 'WinRM did not respond on port 5985 (HTTP) or 5986 (HTTPS).'
             $result.EndTime = Get-Date
             return [pscustomobject]$result
         }
-        # Opt-in path only - see this file's header note on WMI/DCOM bootstrap and its
-        # lateral-movement-technique signature before turning this on for a real engagement.
-        try {
-            Enable-RemoteWinRm -ComputerName $ComputerName -Credential $Credential
-            $weEnabledWinRm = $true
-        } catch {
-            $result.Status = 'Unreachable'
-            $result.ErrorMessage = "WinRM was unreachable and enabling it remotely failed: $($_.Exception.Message)"
-            $result.EndTime = Get-Date
-            return [pscustomobject]$result
-        }
-        if (-not (Wait-ForWinRmPort -ComputerName $ComputerName -TimeoutSeconds 60)) {
-            $result.Status = 'Unreachable'
-            $result.ErrorMessage = 'Enabled WinRM remotely, but it did not become reachable within 60 seconds.'
-            $result.EndTime = Get-Date
-            # Still attempt to revert - Enable-PSRemoting may have partially succeeded even
-            # though the port never answered (e.g. behind a firewall this tool can't see past).
-            try { Disable-RemoteWinRm -ComputerName $ComputerName -Credential $Credential } catch { }
-            return [pscustomobject]$result
-        }
-        $result.WinRmEnabledByThisTool = $true
     }
 
     $session = $null
     $remoteResultInfo = $null
+    $copiedBack = $false
+    # What is still wrong once the results are here. Any of it makes the run 'Partial', not 'Succeeded'.
+    $problems = [System.Collections.Generic.List[string]]::new()
     $taskName = 'DiscoverWindowsServer_{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))
     # Per-run subfolder of the caller's staging/output roots, not the bare roots themselves.
     # Confirmed live with -MaxConcurrency > 1: two targets that resolve to the SAME physical
@@ -564,6 +638,15 @@ function Invoke-RemoteDiscoveryRun {
     $RemoteStagingPath = Join-Path $RemoteStagingPath $taskName
     $RemoteOutputRoot = Join-Path $RemoteOutputRoot $taskName
     try {
+        if ($bootstrap) {
+            # Opt-in path only - see this file's header note on the WMI/DCOM bootstrap. Inside this
+            # try, so that whatever happens next the finally block puts back what was changed.
+            try { Enable-RemoteWinRm -ComputerName $ComputerName -Credential $Credential -Changed $winRmChanged }
+            catch { throw "WinRM was unreachable and enabling it remotely failed: $($_.Exception.Message)" }
+            if (-not (Wait-ForWinRmPort -ComputerName $ComputerName -TimeoutSeconds 60)) { throw 'Enabled WinRM remotely, but it did not become reachable within 60 seconds.' }
+            $result.Status = 'Failed'   # reachable now: anything that goes wrong from here is a failed run
+        }
+
         # -Authentication Kerberos explicitly, not left to WinRM's own default negotiation -
         # tested live against this lab and confirmed the difference matters: with no
         # -Authentication specified, New-PSSession failed with "Access is denied" against a
@@ -577,16 +660,17 @@ function Invoke-RemoteDiscoveryRun {
         # sidesteps whatever that negotiation quirk is rather than depending on it not mattering.
         $sessionArgs = @{ ComputerName = $ComputerName; ErrorAction = 'Stop'; Authentication = 'Kerberos' }
         if ($Credential) { $sessionArgs['Credential'] = $Credential }
+        if ($useSsl) { $sessionArgs['UseSSL'] = $true }
 
-        if ($weEnabledWinRm) {
+        if ($winRmChanged.Count) {
             # Retry only in this specific case - a target that was ALREADY reachable doesn't
             # need it, and blindly retrying every connection would hide real, persistent auth
             # failures behind a slow multi-attempt loop. Confirmed live: right after
-            # Enable-PSRemoting finishes, Test-WSMan (unauthenticated - just "is the WS-Man
+            # WinRM comes up, Test-WSMan (unauthenticated - just "is the WS-Man
             # protocol layer responding") succeeds well before the AUTHENTICATED path is actually
             # ready - an immediate New-PSSession with a valid credential still got "Access is
             # denied", while the identical call 5 seconds later succeeded. This is a genuine
-            # settling gap in what Enable-PSRemoting sets up (likely the session configuration's
+            # settling gap in WinRM's own startup (likely the session configuration's
             # own authorization registration lagging the raw listener), not a credential or
             # auth-mode problem - Test-WSMan simply can't detect it because it never authenticates
             # at all.
@@ -595,7 +679,7 @@ function Invoke-RemoteDiscoveryRun {
                 $sessionAttempts++
                 try { $session = New-PSSession @sessionArgs }
                 catch {
-                    if ($sessionAttempts -ge 5) { throw }
+                    if ($sessionAttempts -ge 5) { throw "$($_.Exception.Message) (If access is denied for a valid account, PowerShell remoting itself may be switched off on this server with Disable-PSRemoting. This tool does not change that.)" }
                     Start-Sleep -Seconds 5
                 }
             } while (-not $session -and $sessionAttempts -lt 5)
@@ -940,39 +1024,66 @@ try {
                     "Scheduled task finished but no output folder was found on the target, and no task log was found either. $resultCodeNote $heartbeatNote $traceNote"
                 }
             } else {
-                if (-not (Test-Path -LiteralPath $LocalOutputRoot)) { New-Item -ItemType Directory -Path $LocalOutputRoot -Force | Out-Null }
-                Copy-Item -Path $remoteResultInfo.FullName -Destination $LocalOutputRoot -FromSession $session -Recurse -Force -ErrorAction Stop
+                $localRun = Join-Path $LocalOutputRoot $remoteResultInfo.Name
+                $size = { param($Path) $m = Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction Stop | Measure-Object -Property Length -Sum; '{0} file(s), {1} bytes' -f $m.Count, [int64]$m.Sum }
+                try {
+                    if (-not (Test-Path -LiteralPath $LocalOutputRoot)) { New-Item -ItemType Directory -Path $LocalOutputRoot -Force | Out-Null }
+                    Copy-Item -Path $remoteResultInfo.FullName -Destination $LocalOutputRoot -FromSession $session -Recurse -Force -ErrorAction Stop
+                    # Copy-Item between sessions can return without an error and without every file (see above).
+                    $there = Invoke-Command -Session $session -ScriptBlock $size -ArgumentList $remoteResultInfo.FullName -ErrorAction Stop
+                    $here = & $size $localRun
+                    if ($here -ne $there) { throw "the target has $there, this computer received $here" }
+                } catch {
+                    # Renamed so the rollup does not merge half a run as if it were a whole one.
+                    if (Test-Path -LiteralPath $localRun) { Rename-Item -LiteralPath $localRun -NewName "INCOMPLETE_$($remoteResultInfo.Name)" -ErrorAction SilentlyContinue }
+                    throw "Copying the results back failed: $($_.Exception.Message)"
+                }
+                $copiedBack = $true
                 $result.Status = 'Succeeded'
-                $result.LocalResultPath = Join-Path $LocalOutputRoot $remoteResultInfo.Name
+                $result.LocalResultPath = $localRun
+                $problem = Get-RunProblem -RunFolder $localRun
+                if ($problem) { $problems.Add($problem) }
             }
         }
     } catch {
         $result.ErrorMessage = $_.Exception.Message
     } finally {
+
         if ($session) {
             try {
-                Invoke-Command -Session $session -ScriptBlock {
-                    param($TaskName, $Staging, $OutRoot)
+                $remaining = @(Invoke-Command -Session $session -ScriptBlock {
+                    param($TaskName, $Staging, $OutRoot, $CopiedBack)
                     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
                     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-                    Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue
-                    # The whole per-run output root (this also removes fleet-task-log.txt inside
-                    # it, so no separate cleanup step is needed for that) - safe to remove
-                    # unconditionally, success or failure, now that it's scoped by $taskName
-                    # rather than being the shared C:\DiscoveryOut every run used to write into,
-                    # so there's no risk of deleting a DIFFERENT target's output.
-                    Remove-Item -LiteralPath $OutRoot -Recurse -Force -ErrorAction SilentlyContinue
-                } -ArgumentList $taskName, $RemoteStagingPath, $RemoteOutputRoot -ErrorAction SilentlyContinue
-            } catch { }
+                    # Collected output goes only once it is confirmed copied, or when there is none.
+                    # A folder that cannot be listed counts as output. Both paths are scoped by
+                    # $taskName, so this never reaches a DIFFERENT target's output.
+                    $hasOutput = try { [bool](Get-ChildItem -LiteralPath $OutRoot -Directory -Filter 'Discover-WindowsServer_*' -ErrorAction Stop) } catch { $true }
+                    foreach ($p in @($Staging; if ($CopiedBack -or -not $hasOutput) { $OutRoot })) {
+                        for ($try = 1; $try -le 3 -and (Test-Path -LiteralPath $p); $try++) {
+                            if ($try -gt 1) { Start-Sleep -Seconds 2 }   # the engine's process may still be letting go of a file
+                            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    $Staging, $OutRoot | Where-Object { Test-Path -LiteralPath $_ }
+                } -ArgumentList $taskName, $RemoteStagingPath, $RemoteOutputRoot, $copiedBack -ErrorAction Stop)
+                if ($remaining -contains $RemoteStagingPath -or ($copiedBack -and $remaining -contains $RemoteOutputRoot)) { $problems.Add("Not removed from the target: $($remaining -join ', ')") }
+                elseif ($remaining -contains $RemoteOutputRoot) { $problems.Add("The collected output was kept on the target, in $RemoteOutputRoot") }
+            } catch { $problems.Add("Cleanup on the target could not be confirmed ($($_.Exception.Message)). Check $RemoteStagingPath and $RemoteOutputRoot there") }
             Remove-PSSession -Session $session -ErrorAction SilentlyContinue
         }
-        if ($weEnabledWinRm) {
+        if ($winRmChanged.Count) {
+            $result.WinRmEnabledByThisTool = $true
+            $result.WinRmChanges = $winRmChanged -join ', '
             # Immediately, not deferred to end-of-fleet - see this file's header note: the whole
             # point of gating this behind an explicit opt-in is keeping the exposure window as
-            # small as possible. Best-effort: a failed revert is recorded, not thrown, so it
-            # doesn't mask whatever the actual scan result was.
-            try { Disable-RemoteWinRm -ComputerName $ComputerName -Credential $Credential }
-            catch { $result.ErrorMessage = (@($result.ErrorMessage, "WinRM revert failed - it may still be enabled on this target: $($_.Exception.Message)") -ne '') -join ' | ' }
+            # small as possible. The GUI looks for the words 'WinRM revert failed'.
+            try { Disable-RemoteWinRm -ComputerName $ComputerName -Credential $Credential -Changed $winRmChanged }
+            catch { $problems.Add("WinRM revert failed - it may still be enabled on this target: $($_.Exception.Message)") }
+        }
+        if ($problems.Count) {
+            if ($result.Status -eq 'Succeeded') { $result.Status = 'Partial' }
+            $result.ErrorMessage = (@($result.ErrorMessage) + $problems -ne '') -join ' | '
         }
         $result.EndTime = Get-Date
     }
@@ -1027,8 +1138,8 @@ function Invoke-FleetRunsInParallel {
         Each runspace dot-sources THIS SAME script file (by path) rather than importing one
         function's definition the way the lighter-weight Invoke-SubnetWinRmScan does above -
         Invoke-RemoteDiscoveryRun depends on most of the other functions in this file
-        (Test-WinRmPort, Enable-RemoteWinRm, Wait-ForWinRmPort, Disable-RemoteWinRm,
-        Invoke-RemoteProcessViaDcom, ...), so importing just one definition wouldn't be enough.
+        (Test-WinRmPort, Enable-RemoteWinRm, Wait-ForWinRmPort, Disable-RemoteWinRm, ...), so
+        importing just one definition wouldn't be enough.
         Dot-sourcing with no arguments is safe here the same way it already is for Pester/the
         GUI: the "only runs when executed directly" guard at the bottom checks
         $MyInvocation.InvocationName -eq '.', so it only ever defines functions, never starts a
@@ -1077,13 +1188,16 @@ function Invoke-FleetRunsInParallel {
             $ps = [powershell]::Create()
             $ps.RunspacePool = $pool
             [void]$ps.AddScript({
-                param($ScriptPath, $ComputerName, [pscredential]$Credential, $LocalOutputRoot, $LocalToolkitRoot, $Mode, $ProjectType, $ComplianceLens, $TimeoutMinutes, $EnableWinRmIfUnreachable, $FleetStatusDir)
+                param($ScriptPath, [hashtable]$RunArgs)
+                # Dot-sourcing sets every one of the script's own parameters (Mode, TimeoutMinutes, ...) to its
+                # default in this scope, so the chosen values must not be in variables with those names.
                 . $ScriptPath
-                Invoke-RemoteDiscoveryRun -ComputerName $ComputerName -Credential $Credential `
-                    -LocalOutputRoot $LocalOutputRoot -LocalToolkitRoot $LocalToolkitRoot `
-                    -Mode $Mode -ProjectType $ProjectType -ComplianceLens $ComplianceLens -TimeoutMinutes $TimeoutMinutes `
-                    -EnableWinRmIfUnreachable:$EnableWinRmIfUnreachable -FleetStatusDir $FleetStatusDir
-            }).AddArgument($ScriptPath).AddArgument($target).AddArgument($Credential).AddArgument($LocalOutputRoot).AddArgument($LocalToolkitRoot).AddArgument($Mode).AddArgument($ProjectType).AddArgument($ComplianceLens).AddArgument($TimeoutMinutes).AddArgument([bool]$EnableWinRmIfUnreachable).AddArgument($FleetStatusDir)
+                Invoke-RemoteDiscoveryRun @RunArgs
+            }).AddArgument($ScriptPath).AddArgument(@{
+                ComputerName = $target; Credential = $Credential; LocalOutputRoot = $LocalOutputRoot; LocalToolkitRoot = $LocalToolkitRoot
+                Mode = $Mode; ProjectType = $ProjectType; ComplianceLens = $ComplianceLens; TimeoutMinutes = $TimeoutMinutes
+                EnableWinRmIfUnreachable = [bool]$EnableWinRmIfUnreachable; FleetStatusDir = $FleetStatusDir
+            })
             [pscustomobject]@{ ComputerName = $target; PowerShell = $ps; Handle = $ps.BeginInvoke(); Done = $false }
         }
 
@@ -1184,7 +1298,8 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     $failed = @($results | Where-Object { $_.Status -ne 'Succeeded' })
     if ($failed.Count -gt 0) {
-        Write-Host ("Fleet run finished: {0}/{1} succeeded. Not all targets completed - see fleet-run-results.json." -f ($total - $failed.Count), $total) -ForegroundColor Yellow
+        Write-Host ("Fleet run finished: {0}/{1} succeeded. Some targets did not complete or need attention - see fleet-run-results.json." -f ($total - $failed.Count), $total) -ForegroundColor Yellow
+        exit 1
     } else {
         Write-Host ("Fleet run finished: {0}/{0} succeeded." -f $total) -ForegroundColor Green
     }

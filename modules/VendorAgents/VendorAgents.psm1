@@ -81,7 +81,7 @@ function Get-DiscoveryFollowUpQuestions {
     try {
         if ($Context.DataSets.Contains('VendorAgents')) {
             $edr = @($Context.DataSets['VendorAgents'].Rows | Where-Object { $_.Category -eq 'EDR/AV' })
-            if ($edr.Count -gt 0) { Add-FollowUpQuestion -Context $Context -Category 'Vendor support' -Module 'VendorAgents' -Audience 'Both' -Question ('Security agents are present ({0}). Discovery activity may raise alerts - who manages these consoles, and how are the agents handled during migration/decommission?' -f (($edr | ForEach-Object { $_.AgentName }) -join ', ')) | Out-Null }
+            if ($edr.Count -gt 0) { Add-FollowUpQuestion -Context $Context -Category 'Vendor support' -Module 'VendorAgents' -Audience 'Both' -Question 'Security agents are present on this server. Discovery activity may raise alerts - who manages these consoles, and how are the agents handled during migration/decommission?' | Out-Null }
         }
     } catch { }
 }

@@ -637,7 +637,7 @@ function Get-DiscoveryFollowUpQuestions {
     try {
         $pv = Get-SIDatasetRow -Context $Context -Name 'PhysicalVirtualDetection'
         if ($pv -and (ConvertTo-SIBool $pv.IsVirtual)) {
-            Add-FollowUpQuestion -Context $Context -Question ("This server appears to run on '{0}'. Which host/cluster or cloud platform is it on, and is that platform in scope?" -f (Get-SIString $pv.Platform)) -Category 'Infrastructure' -Module 'SystemInventory' -Audience 'Both' | Out-Null
+            Add-FollowUpQuestion -Context $Context -Question 'This server appears to be a virtual machine. Which host/cluster or cloud platform is it on, and is that platform in scope?' -Category 'Infrastructure' -Module 'SystemInventory' -Audience 'Both' | Out-Null
         } elseif ($pv) {
             Add-FollowUpQuestion -Context $Context -Question 'This server appears to be physical hardware. What is its warranty/support status and expected refresh timeline?' -Category 'Infrastructure' -Module 'SystemInventory' -Audience 'Both' | Out-Null
         }
@@ -646,7 +646,7 @@ function Get-DiscoveryFollowUpQuestions {
     try {
         $os = Get-SIDatasetRow -Context $Context -Name 'OperatingSystem'
         if ($os -and (ConvertTo-SIBool $os.IsEndOfLifeOrNear)) {
-            Add-FollowUpQuestion -Context $Context -Question ("The operating system '{0}' is at or near end of support. Is a migration or upgrade already planned, and by when?" -f (Get-SIString $os.Caption)) -Category 'Operating System' -Module 'SystemInventory' -Audience 'Both' | Out-Null
+            Add-FollowUpQuestion -Context $Context -Question 'The operating system on this server is at or near end of support. Is a migration or upgrade already planned, and by when?' -Category 'Operating System' -Module 'SystemInventory' -Audience 'Both' | Out-Null
         }
     } catch { Write-Log -Level WARN -Message 'OS follow-up question generation failed.' -Module 'SystemInventory' -Exception $_ -Context $Context }
 }

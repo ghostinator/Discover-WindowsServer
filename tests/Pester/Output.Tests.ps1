@@ -291,3 +291,53 @@ Describe 'Get-DependencyDiagramSvg' {
         $svg | Should -Match '\+7 more edge'
     }
 }
+
+Describe 'CSV escaping leaves real numbers alone' {
+    It 'writes <Value> (<Type>) as a number' -ForEach @(
+        @{ Value = -5;            Type = 'int' }
+        @{ Value = [long]-5;      Type = 'long' }
+        @{ Value = -2.5;          Type = 'double' }
+        @{ Value = [decimal]-1.5; Type = 'decimal' }
+    ) { Escape-CsvValue -Value $Value | Should -Be ([string]$Value) }
+    It 'still guards text that a spreadsheet would run: <Value>' -ForEach @(@{ Value = '-5' }, @{ Value = '=cmd()' }, @{ Value = '+1' }, @{ Value = '@SUM(A1)' }) {
+        Escape-CsvValue -Value $Value | Should -Be "'$Value"
+    }
+    It 'round-trips a negative number through a file' {
+        $p = Join-Path $TestDrive 'neg.csv'
+        Write-ObjectListToCsv -Rows @([pscustomobject]@{ Offset = -300; Note = '-300' }) -Path $p | Out-Null
+        $r = Import-Csv -LiteralPath $p
+        [int]$r.Offset | Should -Be -300
+        $r.Note | Should -Be "'-300"
+    }
+}
+
+Describe 'A writer never swallows a failed write' {
+    BeforeAll {
+        $script:FailCtx = New-DiscoveryContext -Mode Deep -OutputPath $TestDrive
+        Add-DataSet -Context $script:FailCtx -Name 'A' -Rows @([pscustomobject]@{ X = 1 }) | Out-Null
+        Add-DataSet -Context $script:FailCtx -Name 'B' -Rows @([pscustomobject]@{ X = 2 }) | Out-Null
+        Add-DataSet -Context $script:FailCtx -Name 'C' -Rows @([pscustomobject]@{ X = 3 }) | Out-Null
+    }
+    It '<Name> throws for a missing folder and for a file that is in use' -ForEach @(
+        @{ Name = 'Write-ObjectListToCsv';    With = @{ Rows = @([pscustomobject]@{ A = 1 }) } }
+        @{ Name = 'Write-ObjectListToJson';   With = @{ InputObject = @([pscustomobject]@{ A = 1 }) } }
+        @{ Name = 'Write-MarkdownFile';       With = @{ Content = 'x' } }
+        @{ Name = 'Write-ExcelXmlWorkbook';   With = @{ }; NeedsContext = $true }
+        @{ Name = 'Write-HtmlReport';         With = @{ }; NeedsContext = $true }
+        @{ Name = 'Write-DashboardHtmlReport'; With = @{ }; NeedsContext = $true }
+    ) {
+        if ($NeedsContext) { $With['Context'] = $script:FailCtx }
+        { & $Name @With -Path (Join-Path $TestDrive 'no-such-folder\x.txt') } | Should -Throw "*$Name failed*"
+        $busy = Join-Path $TestDrive "$Name.busy"
+        $lock = [IO.File]::Open($busy, 'Create', 'Write', 'None')
+        try { { & $Name @With -Path $busy } | Should -Throw "*$Name failed*" } finally { $lock.Dispose() }
+    }
+    It 'Export-DiscoveryDatasets writes every other file, then throws naming the one that failed' {
+        foreach ($k in 'Csv', 'Json') { $script:FailCtx.Paths[$k] = (New-Item -ItemType Directory -Path (Join-Path $TestDrive "export-$k") -Force).FullName }
+        $lock = [IO.File]::Open((Join-Path $script:FailCtx.Paths['Csv'] 'B.csv'), 'Create', 'Write', 'None')
+        try { { Export-DiscoveryDatasets -Context $script:FailCtx } | Should -Throw '*1 dataset file(s) could not be written*B.csv*' } finally { $lock.Dispose() }
+        (Get-ChildItem -LiteralPath $script:FailCtx.Paths['Json'] | Sort-Object Name).Name | Should -Be @('A.json', 'B.json', 'C.json')
+        Get-Content -LiteralPath (Join-Path $script:FailCtx.Paths['Csv'] 'C.csv') | Should -Contain '3'
+        Export-DiscoveryDatasets -Context $script:FailCtx | Should -Be 3
+    }
+}

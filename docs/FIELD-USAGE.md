@@ -28,7 +28,7 @@ Output                                 ->  CSV / JSON / workbook / HTML / Markdo
 | `PendingReboot` | SystemInventory | `RebootPending`(bool) |
 | `RolesFeatures` | RolesFeatures | `Name`, `DisplayName`, `InstallState` (rules regex-match `Name`) |
 | `Services` | ServicesTasks | `Name`, `DisplayName`, `StartName`, `PathName`, `PathExists`(bool), `UnquotedPathWithSpaces`(bool), `IsNonMicrosoftAutoStart`(bool) |
-| `ScheduledTasks` | ServicesTasks | `TaskName`, `Principal`, `ActionsText`, `LastTaskResult`, `UsesUncPath`(bool), `LastRunFailed`(bool), `RunsAsDomainAccount`(bool) |
+| `ScheduledTasks` | ServicesTasks | `TaskName`, `Principal`, `ActionsText`, `LastTaskResult`, `UsesUncPath`(bool), `LastRunFailed`(bool; empty when `LastTaskResult` is `Unknown`), `RunsAsDomainAccount`(bool) |
 | `ApplicationFingerprints` | Applications | `ApplicationName`, `Vendor`, `EvidenceSource`, `Confidence`, `LikelyDependencyType` — **built after all collectors run**, not during the Applications module, because matchers reference `ListeningPorts` (Network), `IisSites` (IIS) and `SqlInstances` (SQL), which are collected later. See `Invoke-DiscoveryFingerprintSynthesis`. |
 | `IPConfiguration` | Network | `InterfaceAlias`, `IPv4Address`, `IsStatic`(bool) |
 | `ListeningPorts` | Network | `LocalPort`, `Process`, `ServiceName` |
@@ -49,8 +49,8 @@ Output                                 ->  CSV / JSON / workbook / HTML / Markdo
 | `OtherDatabaseEngines` | SQL | `Engine`, `Evidence` |
 | `OdbcDsns` | SQL | `DsnName`, `Server`, `Database`, `Driver` |
 | `IisSites` | IIS | `Name`, `State` |
-| `IisAppPools` | IIS | `Name`, `IdentityType`, `UserName`, `UsesCustomIdentity`(bool) |
-| `HyperVVMs` | HyperV | `Name`, `State`, `Generation`, `Version`, `VersionBehindHostDefault`(bool), `HasCheckpoints`(bool), `CheckpointCount`, `SwitchNames`, `MemoryMinimumGB`, `MemoryMaximumGB`, `VMPath` |
+| `IisAppPools` | IIS | `Name`, `IdentityType`, `UserName`, `UsesCustomIdentity`(bool, empty when IIS was read through appcmd: identity not known) |
+| `HyperVVMs` | HyperV | `Name`, `State`, `Generation`, `Version`, `VersionBehindHostDefault`(bool), `HasCheckpoints`(bool, empty when it could not be read), `CheckpointCount`, `SwitchNames`, `MemoryMinimumGB`, `MemoryMaximumGB`, `VMPath` |
 | `HyperVDisks` | HyperV | `VMName`, `Path`, `PassThrough`(bool), `VhdType`, `MaxSizeGB`, `FileSizeGB`, `ParentPath`, `IsDifferencing`(bool) |
 | `ClusterDiscovery` | Cluster | *(any rows ⇒ cluster present)* |
 | `ClusterGroups` | Cluster | `Name`, `GroupType`, `OwnerNode`, `State` |
@@ -59,10 +59,10 @@ Output                                 ->  CSV / JSON / workbook / HTML / Markdo
 | `ClusterNetworks` | Cluster | `Name`, `Address`, `Role`, `State` |
 | `RdsDiscovery` | RDS | *(any rows ⇒ RDS present)* |
 | `NpsRadiusDiscovery` | NPS_RADIUS | *(any rows ⇒ NPS/RADIUS present)* |
-| `Certificates` | Certificates | `Subject`, `NotAfter`, `Thumbprint`, `ExpiringSoon`(bool), `HasPrivateKey`(bool) |
+| `Certificates` | Certificates | `Subject`, `NotAfter`, `Thumbprint`, `Expired`(bool), `ExpiringSoon`(bool; within 90 days, not yet expired), `HasPrivateKey`(bool) |
 | `CertificateAuthority` | Certificates | `CAName`, `CAType`, `CAServerName`, `ServiceStatus`, `PublicationUrls`, `UrlsReferenceThisServer`(bool) |
-| `CertificateAuthorityUsage` | Certificates | `CAName`, `Status` (Queried/Unavailable), `LookbackDays`(number), `IssuedInLookback`(number), `Issued30d`(number), `Issued90d`(number), `LastIssued`, `TopTemplates`, `Reason` |
-| `BackupDiscovery` | BackupDR | `Product`, `Evidence` *(absent/empty ⇒ "no backup detected")* |
+| `CertificateAuthorityUsage` | Certificates | `CAName`, `Status` (Queried/Unavailable), `LookbackDays`(number), `IssuedInLookback`(number, including since revoked), `Issued30d`(number), `Issued90d`(number), `RevokedInLookback`(number), `UnissuedInLookback`(number: pending, denied, failed), `LastIssued`, `TopTemplates`, `Reason` |
+| `BackupDiscovery` | BackupDR | `Product`, `Evidence` *(present but empty ⇒ "no backup detected"; absent ⇒ not checked)* |
 | `ConfigDependencyHints` | ConfigDependencyScan | `FilePath`, `IndicatorType`, `RedactedLine` *(absent ⇒ "scan not performed")* |
 | `VendorAgents` | VendorAgents | `AgentName`, `Category` |
 | `PerformanceSnapshot` | PerformanceSnapshot | `CpuPercent`(number) |
@@ -73,8 +73,8 @@ Output                                 ->  CSV / JSON / workbook / HTML / Markdo
 | `SqlServerSummary` | SQL | `MultipleSqlVersions`(bool), `MultipleApplicationInstances`(bool), `TotalDatabaseSizeGB`(number), `AnyBuiltInServiceAccount`(bool), `ProductVersions` |
 | `SqlServices` | SQL | `Name`, `Role`, `Instance`, `Status`, `StartMode`, `AccountType` |
 | `OdbcDrivers` | SQL | `Name`, `Bitness`, `DriverPath` |
-| `ExchangeServer` | ExchangeSmtp | `ProductName`, `Version`, `IsUnsupportedVersion`(bool), `HybridConfigured`(bool), `ManagementToolsOnly`(bool), `CmdletsAvailable`(bool) |
-| `ExchangeReceiveConnectors` | ExchangeSmtp | `Name`, `Bindings`, `RemoteIPRanges`, `ProtocolLoggingLevel`, `AnonymousRelay` |
+| `ExchangeServer` | ExchangeSmtp | `ProductName`, `Version`, `IsUnsupportedVersion`(bool), `HybridConfigured`(bool, blank when not readable), `ManagementToolsOnly`(bool), `CmdletsAvailable`(bool), `FailedQueries` |
+| `ExchangeReceiveConnectors` | ExchangeSmtp | `Name`, `Bindings`, `RemoteIPRanges`, `ProtocolLoggingLevel`, `AnonymousRelay` (True/False/Unknown) |
 | `SmtpRelayClients` | ExchangeSmtp | `ClientIp`, `ClientIdentity`, `ConnectorIds`, `MessagesInTracking`(number), `AcceptedInProtocolLog`(number), `Classification`, `Confidence` |
 | `SmtpRelayAssessment` | ExchangeSmtp | `Status`, `Conditions`, `Recommendation`, `UsageProvenUnused`(bool, always false), `EvidenceCoverageDays`(number) |
 | `RoleUsage` | RoleUsage | `Role`, `Verdict` (Active / Light/Occasional / No activity in window / Unknown), `Evidence`, `EvidenceSource`, `LastActivity`, `WindowDays`(number), `Confidence` |
@@ -84,20 +84,20 @@ Output                                 ->  CSV / JSON / workbook / HTML / Markdo
 | `AppStackSummary` | ApplicationStacks | `Stack`, `HostRole`, `ServerVersions`, `ClientVersions`, `LocalServerClientVersionsDiffer`(bool), `RdsHostWithClient`(bool), `EvidenceIds`, `Confidence` |
 | `ShareRootAcl` | FileShares | `Share`, `ExplicitAceCount`(number), `UnresolvedSidCount`(number), `PermissionComplexity` |
 | `AzureFileSync` | FileShares | *(any rows ⇒ Azure File Sync indicators present)* |
-| `PrintServerSummary` | PrintServer | `ScanWorkflowVerificationNeeded`(bool), `PrintLogStatus`, `PrintManagementAgents`, `HostsRdsSessions`(bool) |
+| `PrintServerSummary` | PrintServer | `ScanWorkflowVerificationNeeded`(bool), `PrintLogStatus`, `PrintLogCoverageDays`(number), `PrintManagementAgents`, `HostsRdsSessions`(bool) |
 | `EntraConnectDetail` | AzureHybrid | `SyncEngineInstalled`(bool), `StagingModeEnabled`, `PassThroughAgentPresent`(bool), `SyncErrorEventsInWindow`(number) |
 | `AdDomainControllers` | ActiveDirectory | `Name`, `OperatingSystem`, `Site`, `IsGlobalCatalog`(bool), `IsReadOnly`(bool), `IsUnsupportedOs`(bool) |
 | `AdHealthChecks` | ActiveDirectory | `Check`, `Result`, `Detail` |
 | `GpoInventory` | ActiveDirectory | `GpoName`, `GpoGuid`, `IsLinked`(bool), `LinkCount`(number), `ServerReferenceCount`(number), `HasGppPasswords`(bool - presence only, the value is never read into a row) |
 | `GpoServerReferences` | ActiveDirectory | `GpoName`, `GpoGuid`, `GpoLinked`(bool), `Scope`, `SettingType`, `Item`, `Reference`, `ReferencedHost`, `ReferencesThisServer`(bool) |
-| `DhcpServerSummary` | DHCP | `HostsActiveDhcp`(bool), `HasFailover`(bool), `ActiveScopeCount`(number) |
+| `DhcpServerSummary` | DHCP | `HostsActiveDhcp`(bool, blank when scopes were not readable), `HasFailover`(bool), `ActiveScopeCount`(number) |
 | `DhcpLeaseActivity` | DHCP | `Status` (Queried/Unavailable), `AuditLogEnabled`(bool), `NewLeases`(number), `Renewals`(number), `Releases`(number), `LastLeaseEvent`, `CoverageDays`(number), `Reason` |
 | `IisUsage` | IIS | `Site`, `Status` (Queried/Unavailable), `WindowDays`(number), `LogFiles`(number), `Requests`(number), `LastRequest`, `CoverageDays`(number), `Reason` |
 | `DnsUsage` | DNS | `Status`, `TotalQueries`(number), `ServerStartTime`, `CoverageDays`(number), `QueriesPerDay`(number), `Reason` |
-| `NpsUsage` | NPS_RADIUS | `Status`, `WindowDays`(number), `Granted`(number), `Denied`(number), `AuditEnabled`(bool), `LastAuth`, `CoverageDays`(number), `Reason` |
+| `NpsUsage` | NPS_RADIUS | `Status`, `WindowDays`(number), `Granted`(number), `Denied`(number), `AuditEnabled`(bool), `AuditSuccess`(bool), `AuditFailure`(bool), `LastAuth`, `CoverageDays`(number), `Reason` |
 | `SqlUsage` | RoleUsageEvidence | `Status`, `RunningInstances`(number), `RemoteClients`(number), `ObservedAt`, `Reason` |
 | `RdsUsage` | RoleUsageEvidence | `Status`, `WindowDays`(number), `SessionEvents`(number), `LastSession`, `CoverageDays`(number), `Reason` |
-| `AdUsage` | RoleUsageEvidence | `Status`, `WindowDays`(number), `TgtRequests`(number), `LastTgt`, `CoverageDays`(number), `Reason` |
+| `AdUsage` | RoleUsageEvidence | `Status`, `WindowDays`(number), `TgtRequests`(number), `AuditSuccess`(bool), `LastTgt`, `CoverageDays`(number), `Reason` |
 | `DnsZones` | DNS | `ZoneName`, `IsConditionalForwarder`(bool), `MasterServers`, `RequiresStaticUpdates`(bool) |
 | `HyperVUnattachedFiles` | HyperV | `Path`, `FileType`, `SizeGB` |
 | `HypervisorInventorySummary` | HypervisorInventory | `RunningVMs`(number), `PoweredOffVMs`(number), `CountConflicts`(number), `CountConflictDetail` |
@@ -111,7 +111,7 @@ Output                                 ->  CSV / JSON / workbook / HTML / Markdo
 `config/risk-rules.json` uses only these condition types — there is **no arbitrary
 expression evaluation**:
 
-- `datasetNotEmpty` / `datasetMissingOrEmpty`
+- `datasetNotEmpty` / `datasetEmpty` / `datasetMissingOrEmpty`
 - `datasetRowCountAtLeast` (`count`)
 - `anyRowFieldEquals` / `anyRowFieldNotEquals` (`field`, `value`)
 - `anyRowFieldMatches` (`field`, `pattern` — .NET regex)
@@ -123,7 +123,8 @@ matched row.
 
 ## "NotDetected" is not "does not exist"
 
-A rule that fires on `datasetMissingOrEmpty` reports that something was **not
-detected** — never that it does not exist. Collectors follow the same discipline via
+A rule that fires on `datasetEmpty` reports that something was **not detected** — never
+that it does not exist. A collector that failed or timed out leaves **no** dataset at all, so
+such a rule stays silent: nobody looked. Collectors follow the same discipline via
 the `Confidence` field (`Confirmed` / `Likely` / `Possible` / `NotDetected` /
 `Unknown`).

@@ -167,8 +167,9 @@ cd C:\Discovery
 Tab-completion will fill in the folder names. Then **read `verification-report.txt` once** to
 satisfy yourself it contains nothing sensitive, and send me its contents.
 
-The one section worth a glance before sharing is *"7. LIMITATIONS REPORTED BY THE RUN"* — those are
-toolkit-authored messages, but a module could in principle interpolate a path into one.
+Runs are numbered in `-Path` order instead of being named, because the folder name holds the computer
+name (`-IncludeHostName` shows it). Section *"7. LIMITATIONS REPORTED BY THE RUN"* prints a message only
+when its exact wording is in the toolkit source, and counts the rest.
 
 If it is a lab box you do not mind sharing wholesale, zipping the run folder is also fine and gives
 me strictly more to work with. Your call.
@@ -221,3 +222,5 @@ Four collectors are also new and have never executed on a server: `WindowsUpdate
   `status\progress.json`, which is updated live. Ctrl-C is safe.
 - **A module throws** — the toolkit logs a limitation and continues by design; the run should still
   complete and produce all artifacts.
+- **The run ends with `INCOMPLETE` (exit code 2)** — part of the output could not be written.
+  `errors.txt` says which part; everything else is there.

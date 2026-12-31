@@ -33,7 +33,7 @@ full safety contract.
 - Windows PowerShell 5.1 (PowerShell 7 works too; no internet; no Excel required).
 - **Windows Server 2012 R2** ships PowerShell 4.0, which is too old. Run
   `tools\Install-LegacyPrerequisites.ps1` there: it shows a plan, asks before each install,
-  **never restarts the machine**, requires a valid Microsoft signature on every installer, and
+  **never restarts the machine**, stops if a restart is pending, requires a valid Microsoft signature on every installer, and
   installs PowerShell 7 side by side (plus the Universal C Runtime update KB2999226 if needed).
   `-PlanOnly` changes nothing; `-SourceFolder` installs from pre-staged files on servers without
   internet. Then run `pwsh.exe -File .\Discover-WindowsServer.ps1`. On 2012 R2 under PowerShell 7,

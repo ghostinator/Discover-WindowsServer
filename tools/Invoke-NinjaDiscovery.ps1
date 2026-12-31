@@ -48,7 +48,8 @@
     philosophy is not leaving discovery output sitting around longer than it has to (see
     the repo README's "output is client data" section). If delivery is skipped (-DeliveryMethod
     None) or fails, the output is left in place so nothing is silently lost - check
-    $env:ProgramData\Discover-WindowsServer\ninja\output on the endpoint.
+    $env:ProgramData\Discover-WindowsServer\ninja\output on the endpoint. Later runs leave it
+    there too and print how many run folders are waiting, so collect or delete them.
 
 .PARAMETER Mode
     Fast, Deep, or Custom (matches Discover-WindowsServer.ps1 -Mode exactly).
@@ -91,16 +92,18 @@
 [CmdletBinding()]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'DeliveryCredentialB64', Justification = 'NinjaOne script parameters are string-only')]
 param(
-    [ValidateSet('Fast', 'Deep', 'Custom')]
+    # ValidateScript, not ValidateSet: a ValidateSet error prints the rejected value, and a
+    # misplaced argument can be the credential. Ninja keeps script output in its run history.
+    [ValidateScript({ if ($_ -in 'Fast', 'Deep', 'Custom') { $true } else { throw 'Use Fast, Deep or Custom.' } })]
     [string]$Mode = 'Fast',
 
-    [ValidateSet('GeneralDiscovery', 'ServerRefresh', 'HyperVRefresh', 'Decommission', 'AzureMigration', 'AppMigration', 'CMMCReadiness')]
+    [ValidateScript({ if ($_ -in 'GeneralDiscovery', 'ServerRefresh', 'HyperVRefresh', 'Decommission', 'AzureMigration', 'AppMigration', 'CMMCReadiness') { $true } else { throw 'Not a project type. See the help at the top of this script.' } })]
     [string]$ProjectType = 'GeneralDiscovery',
 
-    [ValidateSet('None', 'CMMC', 'GeneralSecurity')]
+    [ValidateScript({ if ($_ -in 'None', 'CMMC', 'GeneralSecurity') { $true } else { throw 'Use None, CMMC or GeneralSecurity.' } })]
     [string]$ComplianceLens = 'None',
 
-    [ValidateSet('None', 'Smtp2Go', 'SendGrid', 'Postal', 'Upload')]
+    [ValidateScript({ if ($_ -in 'None', 'Smtp2Go', 'SendGrid', 'Postal', 'Upload') { $true } else { throw 'Use None, Smtp2Go, SendGrid, Postal or Upload.' } })]
     [string]$DeliveryMethod = 'None',
 
     [string]$DeliveryTargetB64 = '',
@@ -120,11 +123,12 @@ $RepoName  = 'Discover-WindowsServer'
 $RepoBranch = 'main'
 
 function ConvertFrom-NinjaBase64 {
-    <# Decodes a base64 Ninja parameter value; '' in, '' out (never errors on empty). #>
-    param([string]$Value)
+    <# Decodes a base64 Ninja parameter value; '' in, '' out (never errors on empty). The error
+       names the parameter, never its value. #>
+    param([string]$Value, [string]$Name = 'Parameter value')
     if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
     try { return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Value)) }
-    catch { throw "Parameter value is not valid base64. Got: $Value" }
+    catch { throw "$Name is not valid base64." }
 }
 
 function Get-PostalTargetParts {
@@ -136,7 +140,7 @@ function Get-PostalTargetParts {
     param([Parameter(Mandatory)][string]$DecodedTarget)
     $parts = $DecodedTarget -split '\|', 2
     if ($parts.Count -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
-        throw "Postal delivery target must decode to '<server-url>|<to-address>'. Got: $DecodedTarget"
+        throw "Postal delivery target must decode to '<server-url>|<to-address>'."
     }
     return [pscustomobject]@{ PostalServerUrl = $parts[0]; ToAddress = $parts[1] }
 }
@@ -184,15 +188,30 @@ function Get-DeliveryInvocationArgs {
     return $deliveryArgs
 }
 
+function Clear-NinjaToolkit {
+    <# Wipes the previous toolkit download. output\ stays: it holds runs that were never delivered. #>
+    param([Parameter(Mandatory)][string]$WorkRoot)
+    if (-not (Test-Path -LiteralPath $WorkRoot)) { return }
+    Get-ChildItem -LiteralPath $WorkRoot -Force | Where-Object { $_.Name -ne 'output' } | Remove-Item -Recurse -Force
+}
+
+function Remove-DeliveredOutput {
+    <# Removes a delivered run folder. $true only when it is really gone. #>
+    param([Parameter(Mandatory)][string]$Path)
+    try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop }
+    catch { Write-Host "Cleanup error: $($_.Exception.Message)" -ForegroundColor Red }
+    return (-not (Test-Path -LiteralPath $Path))
+}
+
 # Only runs when executed directly - not when dot-sourced, matching the same convention
 # tools\Send-DiscoveryOutput.ps1 and Discover-WindowsServer-GUI.ps1 use, so this file's pure
 # functions above are unit-testable without triggering a real download-and-scan.
 if ($MyInvocation.InvocationName -ne '.') {
 
 $effectiveFrom = if ($FromAddress) { $FromAddress } else { $DefaultFromAddress }
-$repoToken = ConvertFrom-NinjaBase64 $RepoTokenB64
-$decodedTarget = ConvertFrom-NinjaBase64 $DeliveryTargetB64
-$decodedCredential = ConvertFrom-NinjaBase64 $DeliveryCredentialB64
+$repoToken = ConvertFrom-NinjaBase64 $RepoTokenB64 -Name '-RepoTokenB64'
+$decodedTarget = ConvertFrom-NinjaBase64 $DeliveryTargetB64 -Name '-DeliveryTargetB64'
+$decodedCredential = ConvertFrom-NinjaBase64 $DeliveryCredentialB64 -Name '-DeliveryCredentialB64'
 
 if ($DeliveryMethod -ne 'None' -and -not $decodedTarget) {
     Write-Host "FATAL: -DeliveryMethod $DeliveryMethod was given but -DeliveryTargetB64 is empty." -ForegroundColor Red
@@ -200,13 +219,13 @@ if ($DeliveryMethod -ne 'None' -and -not $decodedTarget) {
 }
 
 # ---- 1. Fetch the toolkit ------------------------------------------------------
-# Its own subfolder: it's wiped at the start of every run, and the sibling branding\ folder
-# (Core.psm1's Get-DiscoveryBrandingDirectory) must survive that.
+# Its own subfolder: everything but output\ is wiped at the start of every run, and the sibling
+# branding\ folder (Core.psm1's Get-DiscoveryBrandingDirectory) must survive that.
 $workRoot   = Join-Path $env:ProgramData 'Discover-WindowsServer\ninja'
 $toolkitDir = Join-Path $workRoot 'toolkit'
 $zipPath    = Join-Path $workRoot 'toolkit.zip'
 Write-Host "Downloading $RepoOwner/$RepoName@$RepoBranch ..."
-if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
+Clear-NinjaToolkit -WorkRoot $workRoot
 New-Item -ItemType Directory -Path $workRoot -Force | Out-Null
 try {
     # GitHub requires TLS 1.2; Windows PowerShell on 2012 R2/2016 defaults to Ssl3|Tls. Same logic
@@ -237,7 +256,10 @@ try {
     Write-Host "FATAL: discovery run failed: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
-Write-Host "Scan complete: $outputPath"
+# The engine exits 0 only when it wrote everything. An incomplete run is still delivered, but this job fails.
+$scanOk = $LASTEXITCODE -eq 0
+if ($scanOk) { Write-Host "Scan complete: $outputPath" }
+else { Write-Host "FATAL: the scan finished, but part of its output is missing. evidence\logs\errors.txt says what. Run folder: $outputPath" -ForegroundColor Red }
 
 # ---- 3. Deliver, if configured ---------------------------------------------------
 $deliveryOk = $true
@@ -261,14 +283,19 @@ if ($DeliveryMethod -ne 'None') {
 }
 
 # ---- 4. Clean up local output once it's safely delivered ------------------------
+$cleanupOk = $true
 if ($DeliveryMethod -ne 'None' -and $deliveryOk) {
-    try { Remove-Item -LiteralPath $outputPath -Recurse -Force } catch { }
-    Write-Host 'Local output removed after successful delivery.'
+    $cleanupOk = Remove-DeliveredOutput -Path $outputPath
+    if ($cleanupOk) { Write-Host 'Local output removed after successful delivery.' }
+    else { Write-Host "FATAL: delivered, but the local output could not be fully removed. Delete it by hand: $outputPath" -ForegroundColor Red }
 } else {
     Write-Host "Local output left in place: $outputPath"
 }
+# Runs that were never delivered stay until someone collects them, so say how many there are.
+$leftBehind = @(Get-ChildItem -LiteralPath $outputRoot -Directory -ErrorAction SilentlyContinue)
+if ($leftBehind.Count) { Write-Host "$($leftBehind.Count) run folder(s) on this endpoint under $outputRoot" }
 
-if (-not $deliveryOk) { exit 1 }
+if (-not $scanOk -or -not $deliveryOk -or -not $cleanupOk) { exit 1 }
 exit 0
 
 }
