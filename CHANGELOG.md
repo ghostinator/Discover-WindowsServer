@@ -2,6 +2,34 @@
 
 Release notes. The detailed defect-by-defect history lives in [HISTORY.md](HISTORY.md).
 
+## 1.2.1 - fixes: fleet settings, unused disks, "unknown" instead of "none"
+
+Fixes only, no new collectors. **Update if you use 1.2.0 for fleet scans or for Hyper-V cleanup.**
+
+**Check work already done with 1.2.0:**
+
+- A fleet scan ran as Fast with default settings, whatever was chosen. Repeat the ones meant to be Deep, or meant for another project type or compliance lens.
+- A disk file reported as not attached to any VM may be in use (a parent disk, a checkpoint, or a VM on another cluster node). Check it before deleting it.
+- Read client-facing files again before relying on them: some could name the server.
+
+### Fixed
+- **Fleet:** Mode, project type, compliance lens, time limit and `-EnableWinRmIfUnreachable` now reach every target. A failed or partial target is no longer shown as succeeded, results are confirmed copied before anything is removed from the target, and the WinRM bootstrap puts back exactly the settings it changed.
+- **Hyper-V:** parent disks and checkpoint disks count as in use. On cluster nodes, network VM folders and unreadable disk chains the leftover-disk check is skipped, and the report says so.
+- **Unknown is not none:** when Hyper-V, file shares, IIS, printers, Exchange, DHCP, scheduled tasks or certificates cannot be read, the check fails or reports Unknown. It no longer returns an empty list. Role usage, decommission readiness, run comparison and the fleet rollup follow the same rule.
+- **Client-facing files:** server names, IP addresses and collected values are kept out. A question reaches a client only when its rule marks it as fixed text. Share and printer names still appear.
+- **Compare-DiscoveryRuns:** `-OutputPath` is respected, and a check that did not run is no longer shown as "everything removed".
+- **Output:** a file that could not be written is reported as a limitation instead of being skipped silently.
+- **Ninja and delivery scripts:** error messages no longer repeat parameter values or upload URLs, which can hold credentials.
+- **Install-LegacyPrerequisites:** the installer must be signed by Microsoft itself, not by a name that merely contains it.
+- **Services and tasks:** a fleet run no longer lists its own temporary task.
+
+### Changed exit codes
+- `Discover-WindowsServer.ps1` ends with 2 when the run finished but part of its output is missing.
+- `tools\Invoke-FleetDiscovery.ps1` ends with 1 when any target did not succeed.
+
+### Not tested on real systems
+Exchange 2013-2019, Exchange DAG and Edge servers, a Hyper-V host that cannot list its VMs, and a live NinjaOne tenant.
+
 ## 1.2.0 - role usage detection
 
 Answers "is this installed role actually used?" from existing events, logs and counters. Read-only;

@@ -36,6 +36,22 @@ Decisions locked with the owner:
 
 ---
 
+## 1.2.1 (2026-12-31) - review fixes, then a live run on all six lab servers
+
+Feature summary: [CHANGELOG.md](CHANGELOG.md). Found by running it live, all present in 1.2.0:
+
+- **Fleet settings were ignored.** The parallel runspace dot-sourced `Invoke-FleetDiscovery.ps1`, which reset every
+  parameter of that script to its default. Mode, project type, lens, time limit and the WinRM switch were lost. The
+  chosen values are now passed in a hashtable with its own name. `Compare-DiscoveryRuns.ps1` lost
+  `-OutputPath` the same way.
+- **Disks in use could be listed as leftovers.** Parents and checkpoints were not counted as in use, VMs on other
+  cluster nodes were not known, and Windows PowerShell 5.1 ignores `-Include` together with `-LiteralPath`.
+- **The fleet tool ended with 0 when targets failed,** and each remote scan listed its own scheduled task.
+
+Verified live, Fast and Deep: Server 2012 R2, 2016, 2019 and 2025, a cluster node with Hyper-V, and
+Exchange SE with its services stopped and running. The WinRM bootstrap was run for real on a snapshotted
+server: it changed only what was off, and every setting was back afterwards.
+
 ## 1.1.0 (2026-10-14) - migration scoping, GPO inspection, first live Exchange run
 
 Feature summary: [CHANGELOG.md](CHANGELOG.md). Found while testing it live:
